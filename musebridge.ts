@@ -5,7 +5,8 @@
 // - muse/muse-chat: a conversation with Muse. Messages go to a Muse side chat as they are; replies come back as text.
 // - muse/muse-coding: Muse as the model behind Pi's coding loop. Pi runs every tool locally; for each turn Muse Bridge
 //   sends the new part of the conversation and gets back one JSON object, either a tool call or a final answer.
-// See README.md.
+// Plus /muse-usage: asks Muse (in its own dedicated side chat) how much of the Muse limit is used, and shows it
+// in Pi's footer. There is no usage endpoint for device tokens, so Muse itself is the source; see README.md.
 import { createAssistantMessageEventStream, createProvider, validateToolCall } from "@earendil-works/pi-ai";
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, chmodSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from "node:fs";
@@ -26,7 +27,7 @@ const VERSION = "0.2.0";
 
 const DEBUG = process.env.MUSEBRIDGE_DEBUG === "1";
 const WAIT_ENV = Number(process.env.MUSEBRIDGE_WAIT_SECONDS) || 0;
-const WAIT_MS = { coding: (WAIT_ENV || 300) * 1000, chat: (WAIT_ENV || 900) * 1000 }; // Muse's own tasks can take a while
+const WAIT_MS = { coding: (WAIT_ENV || 300) * 1000, chat: (WAIT_ENV || 900) * 1000, usage: (WAIT_ENV || 180) * 1000 }; // Muse's own tasks can take a while
 const POLL_MS = Number(process.env.MUSEBRIDGE_POLL_MS) || 1_000; // how often a waiting turn rechecks (events also wake it)
 const SETTLE_MS = Number(process.env.MUSEBRIDGE_SETTLE_MS) || 6_000;
 const IDLE_CLOSE_MS = Number(process.env.MUSEBRIDGE_IDLE_CLOSE_MS) || 120_000;
@@ -82,10 +83,25 @@ interface SessionState {
   resync: boolean; // Pi compacted: the next turn resyncs the same thread
   updated: string;
 }
-interface State { sessions: Record<string, SessionState> }
+// The last /muse-usage result, cached in state.json next to the sessions (absent in state files from before the
+// command existed). threadId is the dedicated usage side chat; it is recorded before the first query is sent, so
+// a failed first check still reuses the same chat next time.
+interface UsageState {
+  threadId: string;
+  checkedAt?: string; // ISO time of the last successful check
+  percent?: number; // percent of the Muse limit used, as Muse reported it
+  reset_display?: string; // when the limit resets, as Muse phrased it (e.g. "3 Jan 18:09 CET")
+  label?: string; // which limit (e.g. "free weekly limit")
+}
+interface State { sessions: Record<string, SessionState>; usage?: UsageState }
 
 function loadState(): State {
-  try { return JSON.parse(readFileSync(STATE_FILE, "utf8")); } catch { return { sessions: {} }; }
+  try {
+    const s = JSON.parse(readFileSync(STATE_FILE, "utf8"));
+    if (!s || typeof s !== "object") return { sessions: {} };
+    if (!s.sessions || typeof s.sessions !== "object") s.sessions = {};
+    return s;
+  } catch { return { sessions: {} }; }
 }
 
 function mutateState(fn: (all: State) => void) {
@@ -311,10 +327,10 @@ const MESSAGE_EVENTS = new Set(["delta.message_start", "delta.text_append", "del
 // belongs to this computer, so every assistant message on it after our send belongs to this turn. A new side chat
 // exists only once its first message is sent, so it is subscribed to right after sending; an existing one before.
 //
-// In coding mode the reply is Muse's newest message. In chat mode it is everything Muse said (it may answer in
-// several messages), reported through onText as it grows.
+// In coding mode the reply is Muse's newest message. In chat and usage mode it is everything Muse said (it may
+// answer in several messages; the usage parser then takes the first JSON object), reported through onText as it grows.
 async function exchange(threadId: string, text: string, isNew: boolean, accessToken: string, signal: AbortSignal | undefined, note: { sent: boolean },
-  mode: Mode = "coding", onText?: (text: string) => void): Promise<string> {
+  mode: Mode | "usage" = "coding", onText?: (text: string) => void): Promise<string> {
   if (encLen(text) > FRAME_LIMIT) throw new BridgeError("muse", `internal: message of ${encLen(text)} bytes exceeds the Muse message limit`);
   const dev = loadDevice()!;
   const deviceId = dev ? identityFrom(dev.mac).nodeId : "";
@@ -327,7 +343,7 @@ async function exchange(threadId: string, text: string, isNew: boolean, accessTo
   let wake: () => void = () => {};
   const current = () => {
     const texts = [...replies.values()].map((r) => r.text).filter(Boolean);
-    return mode === "chat" ? texts.join("\n\n") : texts[texts.length - 1] ?? "";
+    return mode === "coding" ? texts[texts.length - 1] ?? "" : texts.join("\n\n");
   };
   const onEvent = (ev: any) => {
     if (!armed) return;
@@ -751,6 +767,99 @@ function emitToolCall(stream: any, output: any, name: string, args: Record<strin
   output.stopReason = "toolUse";
 }
 
+// ---------- /muse-usage ----------
+
+// There is no usage/quota endpoint for a device token, so the only source for the real Muse limit is Muse
+// itself. /muse-usage sends one short query to a dedicated side chat (never a chat/coding session chat) asking
+// Muse to check its subscription usage afresh and answer with one JSON object, then shows the result in Pi's
+// footer. Every refresh is a full Muse turn: it takes a few seconds and itself uses some of the limit, so the
+// result is cached for 15 minutes and never refreshed automatically.
+const USAGE_CACHE_MS = 15 * 60_000;
+const USAGE_PROMPT = `[Muse Bridge usage check] This is an automated query from Pi's Muse Bridge, sent to this dedicated side chat only to read the Muse limit. Check the current Muse subscription usage/limit afresh now (use your subscription usage information; do not reuse an earlier answer in this chat, and do not save anything to memory). Reply with exactly one JSON object and nothing else, no prose and no code fences:
+{"percent": <number 0-100, percent of the limit USED, not remaining>, "reset_display": "<when the limit resets, short, e.g. 3 Jan 18:09 CET>", "label": "<which limit, short, e.g. free weekly limit>"}
+If you cannot determine the usage, reply with exactly {"error": "<short reason>"} instead.`;
+
+const usageAgeMs = (u: UsageState | undefined): number => {
+  const t = u?.checkedAt ? Date.parse(u.checkedAt) : NaN;
+  return Number.isFinite(t) ? Math.max(0, Date.now() - t) : Infinity;
+};
+const hasUsage = (u: UsageState | undefined): u is UsageState & { percent: number; reset_display: string } =>
+  !!u && typeof u.percent === "number" && Number.isFinite(u.percent) && typeof u.reset_display === "string" && !!u.reset_display;
+const fmtPercent = (p: number) => (Number.isInteger(p) ? String(p) : p.toFixed(1).replace(/\.0$/, ""));
+function fmtAge(ms: number): string {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s}s`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  return h < 48 ? `${h}h ${String(m % 60).padStart(2, "0")}m` : `${Math.round(h / 24)}d`;
+}
+// Footer text; a result older than the cache window says how old it is, so a restored footer never looks fresh.
+function usageStatusText(u: UsageState): string {
+  const base = `Muse ${fmtPercent(u.percent!)}% · reset ${u.reset_display}`;
+  const age = usageAgeMs(u);
+  return age > USAGE_CACHE_MS ? `${base} · checked ${fmtAge(age)} ago` : base;
+}
+function showUsage(ctx: any, u: UsageState | undefined) {
+  try { ctx?.ui?.setStatus?.("muse-usage", u && hasUsage(u) ? usageStatusText(u) : undefined); } catch {}
+}
+
+function parseUsageReply(text: string): { percent: number; reset_display: string; label: string } {
+  const obj = extractJson(text);
+  if (!obj || typeof obj !== "object") throw new BridgeError("invalid", `Muse replied, but not with usage JSON: ${text.slice(0, 160) || "(empty reply)"}`);
+  if (typeof obj.error === "string" && obj.error) throw new BridgeError("muse", `Muse could not determine the usage: ${obj.error.slice(0, 200)}`);
+  const percent = typeof obj.percent === "string" ? parseFloat(obj.percent) : obj.percent;
+  const clean = (v: any, cap: number) => (typeof v === "string" ? v.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, cap) : "");
+  const reset_display = clean(obj.reset_display, 80);
+  if (typeof percent !== "number" || !Number.isFinite(percent) || percent < 0 || percent > 100 || !reset_display) {
+    throw new BridgeError("invalid", `Muse's usage reply was incomplete (percent=${JSON.stringify(obj.percent)}, reset_display=${JSON.stringify(obj.reset_display)}). Try /muse-usage force.`);
+  }
+  return { percent, reset_display, label: clean(obj.label, 60) };
+}
+
+let usageChecking = false;
+async function museUsageCommand(args: string, ctx: any) {
+  const notify = (message: string, type: "info" | "warning" | "error" = "info") => { try { ctx?.ui?.notify?.(message, type); } catch {} };
+  const arg = (args ?? "").trim().toLowerCase();
+  if (arg && !["force", "--force", "-f"].includes(arg)) {
+    notify("Usage: /muse-usage [force] — without force, a result younger than 15 minutes is shown from cache.", "warning");
+    return;
+  }
+  const cached = loadState().usage;
+  if (arg === "" && hasUsage(cached) && usageAgeMs(cached) < USAGE_CACHE_MS) {
+    showUsage(ctx, cached);
+    notify(`Muse usage: ${fmtPercent(cached.percent)}% used${cached.label ? ` (${cached.label})` : ""} · resets ${cached.reset_display} (checked ${fmtAge(usageAgeMs(cached))} ago, cached; /muse-usage force to refresh)`);
+    return;
+  }
+  if (usageChecking) { notify("A Muse usage check is already running.", "warning"); return; }
+  usageChecking = true;
+  try {
+    if (!loadDevice()) throw new BridgeError("auth", "This computer is not paired with Muse yet. Run /login and choose Muse Bridge.");
+    let auth: any;
+    try { auth = await ctx?.modelRegistry?.getProviderAuth?.("muse"); } catch { auth = undefined; }
+    const accessToken: string = auth?.auth?.apiKey ?? auth?.apiKey ?? (typeof auth === "string" ? auth : "");
+    if (!accessToken) throw new BridgeError("auth", "No Muse credentials in Pi. Run /login and choose Muse Bridge.");
+
+    const threadId = cached?.threadId || randomUUID();
+    const isNew = !cached?.threadId;
+    // Record the dedicated chat before sending, so even a failed first check reuses it instead of creating another.
+    mutateState((all) => { all.usage = { ...all.usage, threadId }; });
+    try { ctx?.ui?.setStatus?.("muse-usage", "Muse usage: checking…"); } catch {}
+    notify("Checking Muse usage… (this sends a message to Muse and uses a little of the limit)");
+    const reply = await exchange(threadId, USAGE_PROMPT, isNew, accessToken, undefined, { sent: false }, "usage");
+    const usage: UsageState = { threadId, checkedAt: new Date().toISOString(), ...parseUsageReply(reply) };
+    mutateState((all) => { all.usage = usage; });
+    showUsage(ctx, usage);
+    notify(`Muse usage: ${fmtPercent(usage.percent!)}% used${usage.label ? ` (${usage.label})` : ""} · resets ${usage.reset_display}`);
+  } catch (e: any) {
+    showUsage(ctx, hasUsage(cached) ? cached : loadState().usage);
+    notify(`Muse usage check failed: ${e instanceof BridgeError ? e.message : (e?.message ?? e)}`, "error");
+  } finally {
+    usageChecking = false;
+    releaseLink();
+  }
+}
+
 // ---------- login (Pi's built-in /login) ----------
 
 // Pairing this computer with Muse over Bluetooth yields device tokens, which Pi stores and refreshes like any
@@ -838,10 +947,18 @@ export default function (pi: any) {
     api: { stream: streamBridge, streamSimple: streamBridge },
   }));
 
+  pi.registerCommand("muse-usage", {
+    description: "Show how much of your Muse limit is used (cached for 15 minutes; 'force' refreshes, which itself uses a little of the limit)",
+    getArgumentCompletions: (prefix: string) => ("force".startsWith(prefix.trim().toLowerCase()) ? [{ value: "force", label: "force — refresh now, ignoring the 15-minute cache" }] : null),
+    handler: museUsageCommand,
+  });
+
   pi.on("session_start", async (event: any, ctx: any) => {
     const key = ctx.sessionManager?.getSessionFile?.() ?? `ephemeral:${process.pid}`;
     currentKey = key;
     log("session_start", { reason: event?.reason, key });
+    // Restore the usage footer from cache; never query Muse just because a session started.
+    showUsage(ctx, loadState().usage);
 
     // Forget side chats that will never be resumed: the one a "new" session replaces, and those of file-less
     // (ephemeral) sessions whose Pi process is gone. File-backed sessions are kept, since they can be resumed.

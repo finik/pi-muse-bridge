@@ -28,12 +28,17 @@ const model = { api: "musebridge", provider: "muse", id: "muse-coding" };
 const chatModel = { api: "musebridge", provider: "muse", id: "muse-chat" };
 const fake = fakeMuse();
 
+const uiLog = { notify: [], status: [] };
+const fakeUi = () => ({
+  notify: (message, type) => uiLog.notify.push({ message, type }),
+  setStatus: (key, text) => uiLog.status.push({ key, text }),
+});
 async function load(tag) {
   const mod = await import(`../musebridge.ts?${tag}`);
-  const handlers = {}; let provider;
-  mod.default({ registerProvider: (a, b) => (provider = b ?? a), on: (ev, fn) => (handlers[ev] = fn) });
+  const handlers = {}, commands = {}; let provider;
+  mod.default({ registerProvider: (a, b) => (provider = b ?? a), on: (ev, fn) => (handlers[ev] = fn), registerCommand: (name, cmd) => (commands[name] = cmd) });
   mod.__test.setConnect(fake.connect);
-  return { provider, handlers };
+  return { provider, handlers, commands };
 }
 let H = await load("a");
 
@@ -55,14 +60,19 @@ async function turn(messages, { tools = TOOLS, signal, sys = SYS, h = H, apiKey 
   return { events, msg: end, secs: ((Date.now() - t0) / 1000).toFixed(1) };
 }
 async function session(name, reason = "startup", h = H) {
-  await h.handlers.session_start({ reason }, { sessionManager: { getSessionFile: () => join(tmp, name + ".jsonl") } });
+  await h.handlers.session_start({ reason }, { sessionManager: { getSessionFile: () => join(tmp, name + ".jsonl") }, ui: fakeUi() });
 }
+// A command context like Pi's: resolved provider auth plus the capturing UI above.
+const usageCtx = (apiKey = "test-access-token") => ({
+  modelRegistry: { getProviderAuth: async (id) => (id === "muse" && apiKey ? { auth: { apiKey } } : undefined) },
+  ui: fakeUi(),
+});
 
 let pass = 0, fail = 0;
 function check(label, ok, detail = "") { (ok ? pass++ : fail++); console.log(`   ${ok ? "PASS" : "FAIL"} ${label}${detail ? "  -> " + detail : ""}`); }
 async function scenario(name, fn) {
   console.log(`\n## ${name}`);
-  clearSent();
+  clearSent(); uiLog.notify.length = 0; uiLog.status.length = 0;
   try { await fn(); } catch (e) { fail++; console.log("   FAIL exception:", e?.stack ?? e); }
 }
 const textOf = (msg) => msg.content.filter((c) => c.type === "text").map((c) => c.text).join("");
@@ -700,6 +710,45 @@ await scenario("31 current Pi normalized transcript (system messages carry promp
   check("prompt and current section recovered, stale section dropped", s[0].text.includes("expert coding assistant") && s[0].text.includes("Current section marker.") && !s[0].text.includes("Stale section marker."));
   check("removed tool dropped, redefined tool kept", !s[0].text.includes('"name":"write"') && s[0].text.includes('"name":"bash"') && s[0].text.includes("Redefined bash marker."));
   check("user message still delivered", s[0].text.includes("User message: normalized hi"));
+});
+
+await scenario("32 /muse-usage: query, 15-minute cache, force, footer restore, errors", async () => {
+  check("command registered", typeof H.commands["muse-usage"]?.handler === "function" && /force/.test(H.commands["muse-usage"].description));
+  check("old state files have no usage field (backwards compatible)", state().usage === undefined, JSON.stringify(Object.keys(state())));
+  const cmd = H.commands["muse-usage"];
+  const usageReply = (percent) => JSON.stringify({ percent, reset_display: "3 Jan 18:09 CET", label: "free weekly limit" });
+
+  script("__MULTI__:Checking your usage…|||" + usageReply(3)); // Muse may say something before the JSON
+  await cmd.handler("", usageCtx());
+  let s = sent();
+  check("first check sends one query to a new dedicated chat", s.length === 1 && s[0].isNew && s[0].text.includes("usage check") && s[0].text.includes('"percent"') && s[0].text.includes("USED"), s[0]?.text.slice(0, 120));
+  check("result notified and put in the footer", uiLog.notify.some((n) => /3% used \(free weekly limit\).*resets 3 Jan 18:09 CET/.test(n.message)) && uiLog.status.at(-1).key === "muse-usage" && uiLog.status.at(-1).text === "Muse 3% · reset 3 Jan 18:09 CET", JSON.stringify(uiLog.status.at(-1)));
+  const u = state().usage;
+  check("cached in state.json next to the sessions", u.threadId === s[0].thread && u.percent === 3 && u.reset_display === "3 Jan 18:09 CET" && u.label === "free weekly limit" && !!u.checkedAt && Object.keys(state().sessions).length > 0, JSON.stringify(u));
+
+  script(usageReply(99));
+  await cmd.handler("", usageCtx());
+  check("second check within 15 minutes sends nothing, shows cache with its age", sent().length === 1 && uiLog.notify.at(-1).message.includes("3% used") && /cached/.test(uiLog.notify.at(-1).message), uiLog.notify.at(-1).message);
+
+  script(usageReply(4));
+  await cmd.handler("force", usageCtx());
+  s = sent();
+  check("force refreshes on the same dedicated chat", s.length === 2 && s[1].thread === s[0].thread && !s[1].isNew && state().usage.percent === 4 && uiLog.status.at(-1).text === "Muse 4% · reset 3 Jan 18:09 CET", JSON.stringify(state().usage));
+
+  uiLog.status.length = 0;
+  await session("usage-restore");
+  check("session_start restores the footer from cache, no query sent", sent().length === 2 && uiLog.status.at(-1).text === "Muse 4% · reset 3 Jan 18:09 CET", JSON.stringify(uiLog.status.at(-1)));
+
+  await cmd.handler("bogus", usageCtx());
+  check("unknown argument warns and sends nothing", sent().length === 2 && uiLog.notify.at(-1).type === "warning" && /Usage: \/muse-usage/.test(uiLog.notify.at(-1).message), uiLog.notify.at(-1).message);
+
+  script("I cannot tell you that.");
+  await cmd.handler("force", usageCtx());
+  check("unparseable reply is a readable error, cache and footer kept", uiLog.notify.at(-1).type === "error" && /not with usage JSON/.test(uiLog.notify.at(-1).message) && state().usage.percent === 4 && uiLog.status.at(-1).text === "Muse 4% · reset 3 Jan 18:09 CET", uiLog.notify.at(-1).message);
+
+  const beforeAuth = sent().length;
+  await cmd.handler("force", usageCtx(""));
+  check("no credentials: error pointing to /login, nothing sent", sent().length === beforeAuth && uiLog.notify.at(-1).type === "error" && /\/login/.test(uiLog.notify.at(-1).message), uiLog.notify.at(-1).message);
 });
 
 console.log(`\n==== ${pass} passed, ${fail} failed ====`);

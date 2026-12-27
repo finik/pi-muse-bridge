@@ -37,6 +37,7 @@ Muse Bridge is a Pi extension. It adds a provider, **`muse`**, with two models:
   other.
 - Pi's own features keep working: `/compact`, `/new`, forks, session resume, and in coding mode Pi's tool
   confirmations.
+- `/muse-usage` shows how much of your Muse limit is used, in Pi's footer (see [Step 4](#step-4-use-it)).
 
 ---
 
@@ -83,7 +84,7 @@ pi --list-models muse          # shows muse/muse-chat and muse/muse-coding
 
 ### Step 3: pair this computer with your Muse
 
-Muse Bridge signs in through Pi's own `/login`; it adds no commands of its own.
+Muse Bridge signs in through Pi's own `/login`. Its only command of its own is `/muse-usage` (step 4).
 
 1. In Pi, type `/login`, choose **Sign in with an account**, then choose **Muse Bridge**.
 2. Paste the SDK token from step 2 when asked.
@@ -118,6 +119,21 @@ pi --model muse/muse-coding
 ```
 
 The first coding message of a session is the slowest: it carries Pi's instructions and tool list to Muse.
+
+Check how much of your Muse limit is used:
+
+```
+/muse-usage          # shows e.g. "Muse 3% · reset 3 Jan 18:09 CET" in Pi's footer
+/muse-usage force    # refresh now, ignoring the cache
+```
+
+There is no usage endpoint for a device token, so Muse Bridge asks Muse itself: it sends one short query to a
+dedicated side chat (separate from your chat and coding chats) and Muse answers with the percent used and when
+the limit resets. That makes every refresh a full Muse turn — it takes a few seconds and itself uses a little of
+the limit — so the result is cached for 15 minutes (`/muse-usage` inside that window shows the cached value and
+its age, sending nothing), it is never refreshed automatically, and a new Pi session only restores the footer from
+the cache. A footer value older than the cache window says when it was checked. This is the real Muse limit,
+unlike the per-session token estimate Pi shows for the bridge's models (see [3.7](#37-how-it-appears-in-pi)).
 
 ### Troubleshooting
 
@@ -210,6 +226,9 @@ The first turn of a Pi session creates a dedicated Muse side chat and records th
 restarts, so resuming a Pi session continues in the same chats. Two Pi sessions never share a chat, and the main
 Muse chat is never touched. A gadget can't list or archive chats, so a chat Muse Bridge stops using (after `/new`,
 for example) is simply left as it is.
+
+`/muse-usage` has one more dedicated side chat of its own, recorded with its cached result in the same
+`state.json`; it is shared by all Pi sessions and is never used for chat or coding.
 
 Chat and coding keep separate side chats, so the coding protocol never leaks into a conversation. When you switch
 models mid-session, the other side is told what happened in between: the coding chat gets your chat messages and
@@ -308,7 +327,9 @@ Each turn sends one message and follows Muse's answer on the side chat's live ev
   a tool call as one tool-call event with fully parsed arguments; each step is one round trip, typically 3 to 15
   seconds.
 - **Usage:** Muse reports no token counts, so Muse Bridge reports an estimate (characters ÷ 4) to let Pi's
-  compaction trigger at the right time. Cost is always zero.
+  compaction trigger at the right time. Cost is always zero. That estimate says nothing about your Muse limit;
+  `/muse-usage` (step 4) asks Muse for the real percent used and puts it in Pi's footer via `ctx.ui.setStatus`,
+  cached for 15 minutes in `state.json` because each refresh is a Muse turn that itself uses some of the limit.
 
 ### 3.8 Layout, state and tests
 
@@ -329,7 +350,8 @@ test/fake-muse.mjs     stand-in for Muse's chat event stream that can drop, dela
 test/pi-fixture.json   a sample Pi system prompt and tool list
 ```
 
-Runtime files in `~/.pi/agent/musebridge/`: `state.json` (session mapping), `identity.json`, `device.json`, `bin/`
+Runtime files in `~/.pi/agent/musebridge/`: `state.json` (session mapping and the cached `/muse-usage` result),
+`identity.json`, `device.json`, `bin/`
 (the compiled helper) and, with `MUSEBRIDGE_DEBUG=1`, `debug.log`.
 
 ```bash
@@ -342,8 +364,9 @@ compaction, aborts), switching between the two models in one session, and for co
 replies; single and sequential tool calls; tool errors; malformed, fenced and schema-invalid replies with the
 repair path; replies still being written; abort, timeout, dropped connections and missing final statuses;
 `/compact` resync, `/new` and resume; oversized and Unicode content; the working-directory guard; tool-set
-changes; and current Pi's normalized transcript, where the system prompt and tool changes arrive as system
-messages. They also cover login and token refresh, an unreachable Muse, the Noise channel against an independent
+changes; current Pi's normalized transcript, where the system prompt and tool changes arrive as system
+messages; and `/muse-usage` (first query to its dedicated chat, the 15-minute cache, `force`, footer restore on
+session start, and readable errors that keep the cached value). They also cover login and token refresh, an unreachable Muse, the Noise channel against an independent
 responder, the whole Bluetooth pairing exchange against an independent phone implementation, `pairOverBluetooth`
 through a fake helper process speaking the JSON-lines contract, the Linux helper launcher and preflight, and the
 Linux helper's ExchangeMTU parser and notify/write plumbing (with stubbed D-Bus, so no Bluetooth hardware is
