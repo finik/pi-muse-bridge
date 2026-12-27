@@ -45,8 +45,14 @@ Muse Bridge is a Pi extension. It adds a provider, **`muse`**, with two models:
 ### Requirements
 
 - [Pi](https://github.com/earendil-works/pi) (developed against 0.85.1) and Node.js 22.18 or newer
-- macOS with Bluetooth, and Apple's Command Line Tools (`xcode-select --install`), used once to build the small
-  Bluetooth helper that pairing needs (pairing on Linux is planned, see [TODO.md](TODO.md))
+- Bluetooth LE for pairing, on either:
+  - macOS, with Apple's Command Line Tools (`xcode-select --install`), used once to build the small Bluetooth
+    helper that pairing needs; or
+  - Linux with BlueZ and the Python D-Bus/GLib bindings (`sudo apt install bluez python3-dbus python3-gi` on
+    Debian/Ubuntu). Your user needs access to BlueZ: being logged in at the machine's own screen usually
+    suffices, otherwise add yourself to the `bluetooth` group (`sudo usermod -aG bluetooth $USER`, then log out
+    and in). BlueZ also needs `ExchangeMTU = 256` under `[GATT]` in `/etc/bluetooth/main.conf` (see
+    [Troubleshooting](#troubleshooting)); the pairing preflight checks this and tells you if it is missing.
 - A Muse account and the Muse app on your phone
 
 ### Step 1: install the extension
@@ -81,8 +87,9 @@ Muse Bridge signs in through Pi's own `/login`; it adds no commands of its own.
 
 1. In Pi, type `/login`, choose **Sign in with an account**, then choose **Muse Bridge**.
 2. Paste the SDK token from step 2 when asked.
-3. The first time, Muse Bridge builds its Bluetooth helper (a few seconds) and macOS may ask whether your terminal
-   may use Bluetooth. Allow it.
+3. On macOS, the first time, Muse Bridge builds its Bluetooth helper (a few seconds) and macOS may ask whether
+   your terminal may use Bluetooth. Allow it. On Linux it first checks BlueZ, its Python bindings, an adapter and
+   the `ExchangeMTU` setting, and stops with instructions if anything is missing.
 4. When Pi says it is ready, open the Muse app on your phone: **Settings → Devices**, turn on **Developer mode**,
    tap **Add Device**, choose **MuseGadgetXXXXXX** (the name Pi shows), continue past the community-device notice
    and pick the network it offers. No password is needed: the computer already has a network, and the step only
@@ -119,6 +126,19 @@ The first coding message of a session is the slowest: it carries Pi's instructio
   stays ready for 10 minutes). Then close and reopen the Add Device screen in the app.
 - **Building the Bluetooth helper fails:** install Apple's Command Line Tools with `xcode-select --install`, then
   run `/login` again.
+- **Linux: the phone doesn't list the computer:** check `bluetoothctl show` (the adapter must be powered and able
+  to advertise) and `rfkill list`; pairing only advertises while `/login` is waiting. If the phone reports GATT
+  status 133, toggle the phone's Bluetooth off and on.
+- **Linux: "BlueZ denied access":** add yourself to the `bluetooth` group
+  (`sudo usermod -aG bluetooth $USER`), log out and in, then run `/login` again. Do not run Pi or the helper as
+  root.
+- **Linux: "ExchangeMTU" preflight error:** the Muse Android app writes (negotiated MTU − 3)-byte Bluetooth
+  packets and Android rejects writes over 512 bytes, so BlueZ must cap the MTU. Add `ExchangeMTU = 256` under
+  `[GATT]` in `/etc/bluetooth/main.conf`, restart Bluetooth (`sudo systemctl restart bluetooth`), then run
+  `/login` again. Without it, pairing gets as far as the Wi-Fi step and then fails with "Couldn't connect".
+- **Linux: an iPhone asks to bond/pair at the OS level:** BlueZ's battery plugin reads a connecting phone's
+  battery level, which iPhones only answer over a bonded link. Start `bluetoothd` with `--noplugin=battery`
+  (e.g. a systemd drop-in for `bluetooth.service`) and restart Bluetooth.
 - **A turn says Muse isn't reachable:** Muse listed your agent as suspended or refused the connection (HTTP 502,
   503 or 504). Muse Bridge keeps retrying for up to a minute, and asks Muse to wake it with `/vm/wake` as the SDK
   does. The SDK notes that Muse doesn't accept a device's wake yet (it answers 401), so until it does, the agent comes
@@ -166,8 +186,9 @@ anything on it through the link. In coding mode all work on your files goes thro
 
 ### 3.2 Pairing and credentials
 
-- **Pairing (Bluetooth).** `/login` starts a small Bluetooth helper (`muse/ble-helper.swift`, compiled on first use
-  into `~/.pi/agent/musebridge/bin/`). The helper only advertises the device and relays raw packets; the pairing
+- **Pairing (Bluetooth).** `/login` starts a small Bluetooth helper (`muse/ble-helper.swift` on macOS, compiled on
+  first use into `~/.pi/agent/musebridge/bin/`; `muse/ble-helper-linux.py` on Linux, a BlueZ peripheral over
+  D-Bus). The helper only advertises the device and relays raw packets as JSON lines; the pairing
   protocol lives in `muse/pairing.ts`. The phone and the computer agree on a key (P-256 ECDH and HKDF), and every
   record after that is encrypted with AES-GCM. The phone vouches for the SDK token and hands over device
   credentials, which Muse Bridge verifies with Muse before it reports success.
@@ -298,8 +319,12 @@ muse/noise.ts          Noise XX handshake, transport encryption and protobuf fra
 muse/ws.ts             a minimal WebSocket client
 muse/pairing.ts        Bluetooth pairing protocol and device identity
 muse/ble-helper.swift  macOS Bluetooth peripheral that relays pairing packets
+muse/ble-helper-linux.py
+                       Linux (BlueZ) Bluetooth peripheral that relays pairing packets
 package.json           Pi package manifest (`pi.extensions`) and peer dependencies on Pi's libraries
 test/run.mjs           test harness
+test/ble-helper-linux-test.py
+                       Linux helper unit checks that need no Bluetooth hardware
 test/fake-muse.mjs     stand-in for Muse's chat event stream that can drop, delay, split or reject replies
 test/pi-fixture.json   a sample Pi system prompt and tool list
 ```
@@ -318,14 +343,18 @@ replies; single and sequential tool calls; tool errors; malformed, fenced and sc
 repair path; replies still being written; abort, timeout, dropped connections and missing final statuses;
 `/compact` resync, `/new` and resume; oversized and Unicode content; the working-directory guard; and tool-set
 changes. They also cover login and token refresh, an unreachable Muse, the Noise channel against an independent
-responder, and the whole Bluetooth pairing exchange against an independent phone implementation.
+responder, the whole Bluetooth pairing exchange against an independent phone implementation, `pairOverBluetooth`
+through a fake helper process speaking the JSON-lines contract, the Linux helper launcher and preflight, and the
+Linux helper's ExchangeMTU parser and notify/write plumbing (with stubbed D-Bus, so no Bluetooth hardware is
+needed).
 
 ---
 
 ## License
 
-MIT, see [LICENSE](LICENSE), except the files ported from the Muse Gadget SDK (`muse/noise.ts`, `muse/link.ts` and
-`muse/pairing.ts`), which remain under the Apache License 2.0, see [LICENSE-APACHE](LICENSE-APACHE).
+MIT, see [LICENSE](LICENSE), except the files ported from the Muse Gadget SDK (`muse/noise.ts`, `muse/link.ts`,
+`muse/pairing.ts` and `muse/ble-helper-linux.py`), which remain under the Apache License 2.0, see
+[LICENSE-APACHE](LICENSE-APACHE).
 
 **Disclaimer. Muse Bridge is an independent project. It is not made or endorsed by Meta. It was built without any
 internal knowledge of Muse, and its functionality is based entirely on Muse's public
