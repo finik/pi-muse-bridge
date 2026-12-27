@@ -660,5 +660,25 @@ await scenario("30 Linux BLE helper unit checks (no Bluetooth hardware)", async 
   check("helper unit checks pass", out.includes("all checks passed"));
 });
 
+await scenario("31 current Pi normalized transcript (system messages carry prompt and tools)", async () => {
+  await session("s31"); script(final("Normalized transcript works."));
+  const bash = TOOLS.find((t) => t.name === "bash");
+  const messages = [
+    { role: "system", content: SYS, sections: { extra: "Current section marker.", stale: "Stale section marker." }, toolsAdded: TOOLS, timestamp: 0 },
+    { role: "system", content: "", sections: { stale: null }, toolsRemoved: [{ name: "write" }, { name: "bash" }], toolsAdded: [{ ...bash, description: "Redefined bash marker." }], timestamp: 1 },
+    user("normalized hi"),
+  ];
+  let end;
+  for await (const ev of H.provider.streamSimple(model, { messages }, { apiKey: "test-access-token" })) {
+    if (ev.type === "done") end = ev.message;
+    if (ev.type === "error") end = ev.error;
+  }
+  const s = sent();
+  check("final answer", textOf(end) === "Normalized transcript works.", textOf(end));
+  check("prompt and current section recovered, stale section dropped", s[0].text.includes("expert coding assistant") && s[0].text.includes("Current section marker.") && !s[0].text.includes("Stale section marker."));
+  check("removed tool dropped, redefined tool kept", !s[0].text.includes('"name":"write"') && s[0].text.includes('"name":"bash"') && s[0].text.includes("Redefined bash marker."));
+  check("user message still delivered", s[0].text.includes("User message: normalized hi"));
+});
+
 console.log(`\n==== ${pass} passed, ${fail} failed ====`);
 process.exit(fail ? 1 : 0);

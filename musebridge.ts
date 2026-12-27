@@ -395,6 +395,30 @@ function textOf(content: any): string {
 
 const toolsJson = (tools: any[]) => JSON.stringify(tools.map((t) => ({ name: t.name, description: t.description, parameters: t.parameters })));
 
+// Older Pi passed the prompt and tools as context.systemPrompt / context.tools. Current Pi normalizes the
+// transcript before it reaches a provider: both live in system messages (content + named sections, and
+// toolsAdded/toolsRemoved), and the context fields are absent. Replay the system messages to recover the
+// current prompt and tool set, and drop them from the conversation the rest of the bridge tracks.
+function contextState(context: any): { messages: any[]; systemPrompt: string; tools: any[] } {
+  const messages: any[] = [];
+  const promptParts: string[] = context.systemPrompt ? [context.systemPrompt] : [];
+  const sections = new Map<string, string>();
+  const tools = new Map<string, any>((context.tools ?? []).map((t: any) => [t.name, t]));
+  for (const m of context.messages ?? []) {
+    if (m.role !== "system") { messages.push(m); continue; }
+    const text = textOf(m.content);
+    if (text) promptParts.push(text);
+    for (const [name, value] of Object.entries(m.sections ?? {})) {
+      if (value == null) sections.delete(name); else sections.set(name, value as string);
+    }
+    // Pi applies removals before additions within one system message, so a
+    // redefined tool (removed and re-added together) ends up present.
+    for (const t of m.toolsRemoved ?? []) tools.delete(t.name);
+    for (const t of m.toolsAdded ?? []) tools.set(t.name, t);
+  }
+  return { messages, systemPrompt: [...promptParts, ...sections.values()].filter(Boolean).join("\n\n"), tools: [...tools.values()] };
+}
+
 function toolResultMessage(m: any): string {
   const build = (c: string) => JSON.stringify(m.isError
     ? { type: "tool_result", name: m.toolName, ok: false, error: c }
@@ -532,11 +556,9 @@ function streamBridge(model: any, context: any, options?: any) {
       if (mode === "coding") guardWorkingDirectory(); // chat never touches files
       const accessToken: string = options?.apiKey ?? "";
       if (!accessToken || !loadDevice()) throw new BridgeError("auth", "This computer is not paired with Muse yet. Run /login and choose Muse Bridge.");
-      if (mode === "chat") return await chatTurn(stream, output, key, context.messages ?? [], accessToken, signal, note);
+      const { messages, systemPrompt, tools } = contextState(context);
+      if (mode === "chat") return await chatTurn(stream, output, key, messages, accessToken, signal, note);
 
-      const tools: any[] = context.tools ?? [];
-      const messages: any[] = context.messages ?? [];
-      const systemPrompt: string = context.systemPrompt ?? "";
       const toolsText = toolsJson(tools);
       const toolsFp = createHash("sha1").update(toolsText).digest("hex").slice(0, 12);
 
