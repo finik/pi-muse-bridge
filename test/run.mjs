@@ -1,8 +1,9 @@
 // Muse Bridge test harness: drives the registered provider's streamSimple against a fake Muse connection, and
 // checks the Noise channel and the Bluetooth pairing protocol against independent peer implementations.
 // Run: node test/run.mjs   (prints each scenario with the actual observed values)
+import { execFileSync } from "node:child_process";
 import { createCipheriv, createDecipheriv, createECDH, createHash, createHmac, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -527,6 +528,137 @@ await scenario("27 pairing protocol v5 end to end (against an independent phone 
   check("replayed or forged record is rejected", (await read()).length >= 0 && !session.confirmed);
 });
 
+await scenario("28 pairOverBluetooth through a fake helper process (the JSON-lines contract)", async () => {
+  const fakePath = join(tmp, "fake-ble-helper.mjs");
+  const fakeLog = join(tmp, "fake-ble-helper.log");
+  const fakeSource = `
+import { createCipheriv, createDecipheriv, createECDH, createHash, createHmac, hkdfSync, randomBytes } from "node:crypto";
+import { appendFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+import { ChunkAssembler, encodeChunks } from __PAIRING_MODULE__;
+const log = (s) => appendFileSync(process.env.FAKE_HELPER_LOG, s + "\\n");
+const emit = (obj) => process.stdout.write(JSON.stringify(obj) + "\\n");
+const write = (obj) => { for (const p of encodeChunks(Buffer.from(JSON.stringify(obj)), 185)) emit({ ev: "write", data: p.toString("base64") }); };
+log("name=" + process.argv[2]);
+emit({ ev: "state", state: "poweredOn" });
+emit({ ev: "advertising" });
+emit({ ev: "subscribed", mtu: 185 });
+write({ action: "get_device_info" });
+const ecdh = createECDH("prime256v1"); ecdh.generateKeys();
+const mNonce = randomBytes(16);
+let sid, txKey, rxKey, tx = 0n, rx = 0n;
+const nonce = (dir, c) => { const b = Buffer.alloc(12); b[0] = dir; b.writeBigUInt64BE(c, 4); return b; };
+const seal = (obj) => {
+  const c = createCipheriv("aes-256-gcm", txKey, nonce(0, tx));
+  c.setAAD(Buffer.from("hatch-link ble setup v1|" + sid + "|m2d|" + tx));
+  const ct = Buffer.concat([c.update(JSON.stringify(obj)), c.final()]);
+  const env = { action: "pairing_encrypted", type: "pairing_encrypted", session_id: sid, counter: String(tx), ciphertext: ct.toString("base64url"), tag: c.getAuthTag().toString("base64url") };
+  tx++; return env;
+};
+const open = (env) => {
+  const d = createDecipheriv("aes-256-gcm", rxKey, nonce(1, rx));
+  d.setAAD(Buffer.from("hatch-link ble setup v1|" + sid + "|d2m|" + rx));
+  d.setAuthTag(Buffer.from(env.tag, "base64url"));
+  rx++; return JSON.parse(Buffer.concat([d.update(Buffer.from(env.ciphertext, "base64url")), d.final()]).toString());
+};
+const asm = new ChunkAssembler();
+createInterface({ input: process.stdin }).on("line", (line) => {
+  const obj = JSON.parse(line);
+  if (obj.op !== "notify") return;
+  const raw = asm.feed(Buffer.from(obj.data, "base64"));
+  if (!raw) return;
+  const msg = JSON.parse(raw.toString());
+  log("notify=" + (msg.type || msg.status || "?"));
+  if (msg.type === "device_info") {
+    write({ action: "pairing_client_hello", version: 5, pairing_auth: "none", pairing_policy: "confirm_app",
+      mobile_pub: ecdh.getPublicKey().toString("base64url"), mobile_nonce: mNonce.toString("base64url") });
+    globalThis.__info = msg;
+  } else if (msg.type === "pairing_ready") {
+    const info = globalThis.__info;
+    const transcript = ["hatch-link-pairing-v5", "version=5", "initiator_role=mobile", "responder_role=link",
+      "device_id=" + info.device_id, "node_id=" + info.node_id, "mac=" + info.mac, "model=hatch_link",
+      "firmware_version=" + info.version, "selected_cipher_suite=p256-hkdf-sha256-aes-gcm-v1", "pairing_auth=none",
+      "pairing_auth_epoch=0", "pairing_policy=confirm_app", "confirm_timeout_seconds=0",
+      "mobile_pub=" + ecdh.getPublicKey().toString("base64url"), "device_pub=" + msg.device_pub,
+      "mobile_nonce=" + mNonce.toString("base64url"), "device_nonce=" + msg.device_nonce].join("\\n");
+    const th = createHash("sha256").update(transcript).digest();
+    const secret = ecdh.computeSecret(Buffer.from(msg.device_pub, "base64url"));
+    const salt = createHash("sha256").update(Buffer.concat([mNonce, Buffer.from(msg.device_nonce, "base64url"), th])).digest();
+    const ss = Buffer.from(hkdfSync("sha256", secret, salt, "hatch-link ble setup v1", 32));
+    const exp = (label) => createHmac("sha256", ss).update(Buffer.concat([Buffer.from(label), Buffer.from([1])])).digest();
+    txKey = exp("mobile->device"); rxKey = exp("device->mobile"); sid = msg.session_id;
+    write(seal({ action: "pairing_client_finished" }));
+  } else if (msg.type === "pairing_encrypted") {
+    const plain = open(msg);
+    log("status=" + (plain.status || plain.type || "?"));
+    if (plain.status === "pairing_confirmed") write(seal({ action: "wifi_scan" }));
+    else if (plain.type === "wifi_scan_result") write(seal({ action: "provision_v2", ssid: "Use current connection", password: "",
+      access_token: "good", refresh_token: "refresh-1", token_type: "device", username: "user",
+      api_url_v2: "https://api.example", noise_host: "noise.example" }));
+  }
+}).on("close", () => process.exit(0));
+`;
+  writeFileSync(fakePath, fakeSource.replace("__PAIRING_MODULE__", JSON.stringify(join(here, "../muse/pairing.ts"))));
+  process.env.FAKE_HELPER_LOG = fakeLog;
+  const notes = [];
+  let registered;
+  const provisioned = await pairing.pairOverBluetooth({
+    identity: pairing.identityFrom("02:aa:bb:cc:dd:ee"),
+    sdkToken: "mgst_" + "A".repeat(42) + "A",
+    version: "0.2.0",
+    binDir: join(tmp, "bin"),
+    signal: new AbortController().signal,
+    timeoutMs: 5000,
+    notify: (kind, message) => notes.push(kind + ": " + message),
+    helperCommand: { command: process.execPath, args: [fakePath] },
+    verify: async (c) => c.access === "good" ? [{ vmId: "vm1", vmName: "vm1", vmUrl: "wss://x", vmToken: "t", isDefault: true }] : [],
+    afterProvisioned: async (p) => { registered = p; },
+  });
+  // auth_ok is sent while the phone is still connected, but the fake helper
+  // process may not have logged it yet when pairing resolves.
+  let log = "";
+  for (let i = 0; i < 40; i++) {
+    log = readFileSync(fakeLog, "utf8");
+    if (log.includes("status=auth_ok")) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  check("helper got the BLE name as its only argument", log.includes("name=MuseGadgetCCDDEE"), log.split("\n")[0]);
+  check("advertising event produced the pairing instructions", notes.some((n) => n.includes("MuseGadgetCCDDEE")), notes.join(" / "));
+  check("provisioned through the fake helper", provisioned.access === "good" && provisioned.refresh === "refresh-1" && provisioned.noiseHost === "noise.example" && provisioned.vms.length === 1);
+  check("afterProvisioned ran before pairing resolved", registered?.access === "good");
+  check("phone saw auth_ok", log.includes("status=auth_ok"), log.replace(/\n/g, " | "));
+});
+
+await scenario("29 Linux helper launcher and preflight", async () => {
+  const fakeBin = join(tmp, "fakebin");
+  mkdirSync(fakeBin, { recursive: true });
+  const fakePython = join(fakeBin, "python3");
+  const oldPath = process.env.PATH;
+  try {
+    writeFileSync(fakePython, "#!/bin/sh\nexit 0\n");
+    chmodSync(fakePython, 0o755);
+    process.env.PATH = fakeBin + ":" + oldPath;
+    const cmd = pairing.ensureHelper(join(tmp, "bin"), () => {}, "linux");
+    check("Linux launches the Python BlueZ helper", cmd.command === "python3" && cmd.args.length === 1 && cmd.args[0].endsWith("ble-helper-linux.py"), JSON.stringify(cmd));
+
+    writeFileSync(fakePython, "#!/bin/sh\necho '{\"ev\":\"error\",\"message\":\"BlueZ denied access; add yourself to the bluetooth group\"}'\nexit 1\n");
+    chmodSync(fakePython, 0o755);
+    let err;
+    try { pairing.ensureHelper(join(tmp, "bin"), () => {}, "linux"); } catch (e) { err = e; }
+    check("preflight error is surfaced verbatim", /bluetooth group/.test(err?.message ?? ""), err?.message);
+  } finally {
+    process.env.PATH = oldPath;
+  }
+  let err;
+  try { pairing.ensureHelper(join(tmp, "bin"), () => {}, "win32"); } catch (e) { err = e; }
+  check("unsupported platforms still fail clearly", /macOS and Linux/.test(err?.message ?? ""), err?.message);
+});
+
+await scenario("30 Linux BLE helper unit checks (no Bluetooth hardware)", async () => {
+  const out = execFileSync("python3", [join(here, "ble-helper-linux-test.py")], { encoding: "utf8" });
+  for (const line of out.trim().split("\n")) console.log(line);
+  check("helper unit checks pass", out.includes("all checks passed"));
+});
+
 console.log(`\n==== ${pass} passed, ${fail} failed ====`);
-console.log(`(temp dir: ${tmp})`);
 process.exit(fail ? 1 : 0);

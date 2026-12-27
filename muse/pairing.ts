@@ -4,7 +4,8 @@
 // Pairing this computer as a Muse gadget, ported from the Muse Gadget SDK (linux/src/musegadget: pairing.py,
 // ble_setup.py, ble_framing.py, pair.py; Apache-2.0). The Muse phone app finds the computer over Bluetooth, runs
 // an encrypted handshake with it (protocol v5, community mode), and hands over device tokens. The Bluetooth radio
-// is driven by a tiny native helper (ble-helper.swift); everything else happens here.
+// is driven by a tiny platform helper (ble-helper.swift on macOS, ble-helper-linux.py on Linux); everything
+// else happens here.
 import { spawn, execFileSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createCipheriv, createDecipheriv, createECDH, createHash, createHmac, hkdfSync, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -342,13 +343,41 @@ const INFO_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
 </dict></plist>
 `;
 
-/** Compile ble-helper.swift once per source version into `binDir`; returns the binary's path. */
-export function ensureHelper(binDir: string, onProgress: (m: string) => void): string {
-  if (process.platform !== "darwin") throw new Error("Pairing over Bluetooth is only supported on macOS for now.");
+export interface HelperCommand { command: string; args: string[] }
+
+function linuxHelper(): HelperCommand {
+  const script = join(here, "ble-helper-linux.py");
+  try {
+    execFileSync("python3", [script, "--check"], { stdio: ["ignore", "pipe", "pipe"], timeout: 10_000 });
+  } catch (e: any) {
+    if (e?.code === "ENOENT") {
+      throw new Error("Python 3 was not found. Install the Linux Bluetooth dependencies with `sudo apt install bluez python3 python3-dbus python3-gi`, then run /login again.");
+    }
+    // The helper reports preflight failures as the same JSON error event it uses while pairing.
+    const line = String(e?.stdout ?? "").trim().split("\n").at(-1);
+    try {
+      const ev = JSON.parse(line ?? "");
+      if (ev.ev === "error" && typeof ev.message === "string") throw new Error(ev.message);
+    } catch (parsed: any) {
+      if (parsed instanceof Error && parsed.message && !(parsed instanceof SyntaxError)) throw parsed;
+    }
+    const why = String(e?.stderr ?? e?.message ?? e).trim().split("\n").slice(-3).join(" ");
+    throw new Error(`Could not start the Linux Bluetooth helper: ${why}. Install its dependencies with \`sudo apt install bluez python3-dbus python3-gi\`, make sure bluetoothd is running, then run /login again.`);
+  }
+  return { command: "python3", args: [script] };
+}
+
+/**
+ * Prepare the platform Bluetooth helper. On macOS, compile ble-helper.swift once per source version into
+ * `binDir`; on Linux, preflight the BlueZ helper script. `platform` is injectable for tests.
+ */
+export function ensureHelper(binDir: string, onProgress: (m: string) => void, platform: string = process.platform): HelperCommand {
+  if (platform === "linux") return linuxHelper();
+  if (platform !== "darwin") throw new Error("Pairing over Bluetooth is only supported on macOS and Linux for now.");
   const src = join(here, "ble-helper.swift");
   const hash = createHash("sha256").update(readFileSync(src)).update(INFO_PLIST).digest("hex").slice(0, 12);
   const bin = join(binDir, `musebridge-ble-${hash}`);
-  if (existsSync(bin)) return bin;
+  if (existsSync(bin)) return { command: bin, args: [] };
   onProgress("Building the Bluetooth helper (first time only, about 10 seconds)...");
   mkdirSync(binDir, { recursive: true, mode: 0o700 });
   const plist = join(binDir, "Info.plist");
@@ -362,14 +391,14 @@ export function ensureHelper(binDir: string, onProgress: (m: string) => void): s
   }
   chmodSync(bin + ".tmp", 0o755);
   renameSync(bin + ".tmp", bin);
-  return bin;
+  return { command: bin, args: [] };
 }
 
 class BleHelper implements SetupTransport {
   private child: ChildProcessWithoutNullStreams;
   private mtuValue = MAX_PACKET + 3;
-  constructor(bin: string, name: string, on: (ev: any) => void) {
-    this.child = spawn(bin, [name], { stdio: ["pipe", "pipe", "pipe"] });
+  constructor(helper: HelperCommand, name: string, on: (ev: any) => void) {
+    this.child = spawn(helper.command, [...helper.args, name], { stdio: ["pipe", "pipe", "pipe"] });
     createInterface({ input: this.child.stdout }).on("line", (line) => {
       let ev: any;
       try { ev = JSON.parse(line); } catch { return; }
@@ -399,11 +428,15 @@ export interface PairOptions {
   notify: (kind: "info" | "progress", message: string) => void;
   /** Runs right after the tokens are verified and while the phone is still connected: register with Muse now. */
   afterProvisioned: (p: Provisioned) => Promise<void>;
+  /** Test/embedder seam: use this helper command instead of preparing the platform helper. */
+  helperCommand?: HelperCommand;
+  /** Test/embedder seam: verify delivered tokens instead of asking Muse. */
+  verify?: (c: Omit<Provisioned, "vms">) => Promise<Vm[]>;
 }
 
 /** Advertise until the Muse app pairs this computer; resolves with the device tokens. */
 export async function pairOverBluetooth(o: PairOptions): Promise<Provisioned> {
-  const bin = ensureHelper(o.binDir, (m) => o.notify("progress", m));
+  const helperCommand = o.helperCommand ?? ensureHelper(o.binDir, (m) => o.notify("progress", m));
   return new Promise<Provisioned>((resolve, reject) => {
     let settled = false, provisioned: Provisioned | undefined;
     const session = new PairingSession(o.identity, o.version, o.sdkToken);
@@ -417,23 +450,27 @@ export async function pairOverBluetooth(o: PairOptions): Promise<Provisioned> {
     };
     const onAbort = () => finish(new Error("Pairing cancelled."));
     const timer = setTimeout(() => finish(new Error("Pairing timed out: the Muse app did not finish within 10 minutes. Run /login to try again.")), o.timeoutMs ?? 600_000);
-    const helper = new BleHelper(bin, o.identity.bleName, (ev) => {
+    const helper = new BleHelper(helperCommand, o.identity.bleName, (ev) => {
       if (ev.ev === "write") controller.onWrite(Buffer.from(ev.data, "base64"));
       else if (ev.ev === "subscribed") o.notify("progress", "The Muse app connected over Bluetooth...");
       else if (ev.ev === "unsubscribed") controller.onDisconnect();
       else if (ev.ev === "advertising") {
         o.notify("info", `Ready to pair. On your phone, in the Muse app: Settings > Devices, turn on Developer mode, tap Add Device (+), choose "${o.identity.bleName}", continue past the community-device notice, and pick the network it shows (no password needed). Keep this window open; it stays ready for 10 minutes.`);
       } else if (ev.ev === "state") {
-        if (ev.state === "unauthorized") finish(new Error("macOS denied Bluetooth access. Allow it for your terminal app in System Settings > Privacy & Security > Bluetooth, then run /login again."));
+        if (ev.state === "unauthorized") finish(new Error(process.platform === "darwin"
+          ? "macOS denied Bluetooth access. Allow it for your terminal app in System Settings > Privacy & Security > Bluetooth, then run /login again."
+          : "Bluetooth access was denied. Check your BlueZ permissions (on Linux, membership in the `bluetooth` group), then run /login again."));
         else if (ev.state === "poweredOff") finish(new Error("Bluetooth is off. Turn it on and run /login again."));
         else if (ev.state === "unsupported") finish(new Error("This computer's Bluetooth can't advertise (Bluetooth LE peripheral mode is unsupported)."));
-        else if (ev.state === "unknown") o.notify("progress", "Waiting for Bluetooth (macOS may ask to allow Bluetooth access; click Allow)...");
+        else if (ev.state === "unknown") o.notify("progress", process.platform === "darwin"
+          ? "Waiting for Bluetooth (macOS may ask to allow Bluetooth access; click Allow)..."
+          : "Waiting for Bluetooth...");
       } else if (ev.ev === "error") finish(new Error(`Bluetooth: ${ev.message}`));
       else if (ev.ev === "exit" && !settled) finish(new Error(`The Bluetooth helper stopped unexpectedly${ev.stderr ? `: ${String(ev.stderr).trim().slice(0, 200)}` : ""}.`));
     });
     const controller = new SetupController({
       session, transport: helper, identity: o.identity, version: o.version,
-      verify: (c) => fetchVms(c.access, c.apiUrl, o.signal),
+      verify: o.verify ?? ((c) => fetchVms(c.access, c.apiUrl, o.signal)),
       onProgress: (m) => o.notify("progress", m),
       onProvisioned: (p) => {
         provisioned = p;
