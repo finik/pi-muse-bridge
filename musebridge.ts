@@ -179,24 +179,27 @@ function replaySystem(context: any): { systemPrompt: string; tools: any[]; messa
   const all: any[] = context?.messages ?? [];
   const sysMsgs = all.filter((m) => m?.role === "system");
   if (!sysMsgs.length) return { systemPrompt: context?.systemPrompt ?? "", tools: context?.tools ?? [], messages: all };
-  const text = (c: any) => (typeof c === "string" ? c : Array.isArray(c) ? c.map((p: any) => (p?.type === "text" ? p.text : "")).join("") : "");
   const contents: string[] = [];
   const sections = new Map<string, string>();
-  const tools = new Map<string, any>();
+  // Seed with the older context.tools when present, so replayed removals still apply to them instead of the
+  // fallback resurrecting a removed tool after the replay.
+  const tools = new Map<string, any>((context?.tools ?? []).filter((t: any) => t?.name).map((t: any) => [t.name, t]));
   for (const m of sysMsgs) {
-    const c = text(m.content);
+    const c = textOf(m.content);
     if (c) contents.push(c);
     for (const [name, value] of Object.entries(m.sections ?? {})) {
       if (value === null) sections.delete(name);
       else sections.set(name, value as string);
     }
-    for (const t of m.toolsAdded ?? []) if (t?.name) tools.set(t.name, t);
+    // Pi applies removals before additions within one system message, so a redefined tool (removed and
+    // re-added together) ends up present with its new declaration.
     for (const t of m.toolsRemoved ?? []) tools.delete(typeof t === "string" ? t : t?.name);
+    for (const t of m.toolsAdded ?? []) if (t?.name) tools.set(t.name, t);
   }
   const base = contents.length ? [contents[0], ...sections.values(), ...contents.slice(1)] : [...sections.values()];
   return {
     systemPrompt: base.filter(Boolean).join("\n\n"),
-    tools: [...tools.values(), ...(context?.tools ?? []).filter((t: any) => !tools.has(t?.name))],
+    tools: [...tools.values()],
     messages: all.filter((m) => m?.role !== "system"),
   };
 }

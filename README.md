@@ -44,7 +44,7 @@ Muse Bridge is a Pi extension. It adds a provider, **`muse`**, with two models:
 
 ### Requirements
 
-- [Pi](https://github.com/earendil-works/pi) (developed against 0.85.1) and Node.js 22.18 or newer
+- [Pi](https://github.com/earendil-works/pi) (developed against 0.85.1; also tested with 1.12.0) and Node.js 22.18 or newer
 - Bluetooth LE for pairing, on either:
   - macOS, with Apple's Command Line Tools (`xcode-select --install`), used once to build the small Bluetooth
     helper that pairing needs; or
@@ -341,8 +341,9 @@ The scenarios cover chat turns (plain words in, streamed replies, several messag
 compaction, aborts), switching between the two models in one session, and for coding mode plain, empty and long
 replies; single and sequential tool calls; tool errors; malformed, fenced and schema-invalid replies with the
 repair path; replies still being written; abort, timeout, dropped connections and missing final statuses;
-`/compact` resync, `/new` and resume; oversized and Unicode content; the working-directory guard; and tool-set
-changes. They also cover login and token refresh, an unreachable Muse, the Noise channel against an independent
+`/compact` resync, `/new` and resume; oversized and Unicode content; the working-directory guard; tool-set
+changes; and current Pi's normalized transcript, where the system prompt and tool changes arrive as system
+messages. They also cover login and token refresh, an unreachable Muse, the Noise channel against an independent
 responder, the whole Bluetooth pairing exchange against an independent phone implementation, `pairOverBluetooth`
 through a fake helper process speaking the JSON-lines contract, the Linux helper launcher and preflight, and the
 Linux helper's ExchangeMTU parser and notify/write plumbing (with stubbed D-Bus, so no Bluetooth hardware is
