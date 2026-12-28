@@ -44,7 +44,7 @@ Muse Bridge is a Pi extension. It adds a provider, **`muse`**, with two models:
 
 ### Requirements
 
-- [Pi](https://github.com/earendil-works/pi) (developed against 0.85.1; also tested with 1.12.0) and Node.js 22.18 or newer
+- [Pi](https://github.com/earendil-works/pi) 1.12.0 or newer and Node.js 22.18 or newer
 - Bluetooth LE for pairing, on either:
   - macOS, with Apple's Command Line Tools (`xcode-select --install`), used once to build the small Bluetooth
     helper that pairing needs; or
