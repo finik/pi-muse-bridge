@@ -350,7 +350,7 @@ await scenario("24e chat: waiting for an approval says so; abort keeps the chat,
   const m = [user("open example.com"), r.msg, user("hello?")];
   const r2 = await chatTurn(m, { signal: ac.signal });
   check("aborted", r2.msg.stopReason === "aborted");
-  check("message after a cut-off turn carries the interrupted prefix", sent().at(-1).text.startsWith("[Interrupted in Pi:") && sent().at(-1).text.endsWith("hello?"), JSON.stringify(sent().at(-1).text));
+  check("message after a cut-off turn carries the interrupted prefix", sent().at(-1).text.startsWith("[Interrupted in Pi:") && sent().at(-1).text.includes("repeat that answer first") && sent().at(-1).text.endsWith("hello?"), JSON.stringify(sent().at(-1).text));
   script("Back."); m.push(r2.msg, user("ok"));
   await chatTurn(m); const s = sent();
   check("next turn continues the same chat, prefix plus just the new message", s.at(-1).thread === s[0].thread && s.at(-1).text.startsWith("[Interrupted in Pi:") && s.at(-1).text.endsWith("\n\nok"), JSON.stringify(s.at(-1).text));

@@ -545,7 +545,7 @@ async function planTurn(t: TurnInput): Promise<TurnPlan> {
 // There is no stop/cancel verb in the gadget protocol, so a chat turn cut off after its message may have reached
 // Muse (Escape, timeout, a dropped link) is reconciled in words: the next message carries this prefix. It is the
 // one addition chat mode makes to the user's words, and only after such an interruption.
-const INTERRUPTED_PREFIX = "[Interrupted in Pi: the previous turn was cut off before its reply reached Pi, and its message may or may not have reached you. Abandon that task and answer only the message below.]\n\n";
+const INTERRUPTED_PREFIX = "[Interrupted in Pi: the previous turn was cut off before its reply reached Pi, and its message may or may not have reached you. If you already answered it, repeat that answer first, because Pi never showed it; if you have not finished it, abandon it instead. Then answer the message below, unless it repeats the interrupted message, in which case the repeated answer is enough.]\n\n";
 
 // Chat mode: Muse keeps the conversation in its side chat, so each turn sends only the user's new message(s), as
 // they are. sentCount points just past the last user message Muse has acknowledged; lastFp fingerprints that
