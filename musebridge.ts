@@ -22,16 +22,25 @@ const STATE_DIR = join(HOME, ".pi", "agent", "musebridge");
 const STATE_FILE = join(STATE_DIR, "state.json");
 const LOG_FILE = join(STATE_DIR, "debug.log");
 const DEVICE_FILE = join(STATE_DIR, "device.json"); // this computer's gadget identity and Muse endpoints (no secrets)
+const CONFIG_FILE = join(STATE_DIR, "config.json"); // optional bridge settings, e.g. {"debug": true}
 const BIN_DIR = join(STATE_DIR, "bin");
 const VERSION = "0.2.0";
 
-const DEBUG = process.env.MUSEBRIDGE_DEBUG === "1";
+// Debug logging: the environment wins; otherwise config.json, so it can live with Pi instead of the shell
+// environment. The log holds metadata only (sizes, states, timings) unless payload logging is explicitly on:
+// MUSEBRIDGE_DEBUG_PAYLOADS=1 or {"debugPayloads": true} also logs sent/reply text (truncated, as the log
+// always truncates) and implies debug logging. Off by default; meant for short diagnostic runs.
+const bridgeConfig: any = (() => { try { return JSON.parse(readFileSync(CONFIG_FILE, "utf8")) ?? {}; } catch { return {}; } })();
+const configFlag = (env: string, key: string): boolean =>
+  process.env[env] !== undefined ? process.env[env] === "1" : bridgeConfig?.[key] === true;
+const DEBUG_PAYLOADS = configFlag("MUSEBRIDGE_DEBUG_PAYLOADS", "debugPayloads");
+const DEBUG = configFlag("MUSEBRIDGE_DEBUG", "debug") || DEBUG_PAYLOADS;
 const WAIT_ENV = Number(process.env.MUSEBRIDGE_WAIT_SECONDS) || 0;
 const WAIT_MS = { coding: (WAIT_ENV || 300) * 1000, chat: (WAIT_ENV || 900) * 1000, usage: (WAIT_ENV || 180) * 1000 }; // Muse's own tasks can take a while
 const POLL_MS = Number(process.env.MUSEBRIDGE_POLL_MS) || 1_000; // how often a waiting turn rechecks (events also wake it)
 const SETTLE_MS = Number(process.env.MUSEBRIDGE_SETTLE_MS) || 6_000;
 const IDLE_CLOSE_MS = Number(process.env.MUSEBRIDGE_IDLE_CLOSE_MS) || 120_000;
-const RETRY_MS = (Number(process.env.MUSEBRIDGE_RETRY_SECONDS) || 60) * 1000; // how long to keep retrying an unavailable Muse
+const RETRY_MS = (Number(process.env.MUSEBRIDGE_RETRY_SECONDS) || 120) * 1000; // how long to keep retrying an unavailable Muse
 const RETRY_POLL_MS = 3_000;
 const TOKEN_LIFETIME_MS = 3 * 3600_000; // the SDK rotates device tokens once they are 3 hours old
 
@@ -237,11 +246,13 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 let link: MuseLink | undefined, linkToken = "", linkConnecting: Promise<MuseLink> | undefined, idleTimer: NodeJS.Timeout | undefined;
 
 // /fetch_vms can list the VM as SUSPENDED, and connecting can be refused with a 502, 503 or 504 (the SDK: "a
-// suspended VM has no route until something wakes it"). Retry for a while before giving up, and ask Muse to wake the
-// VM as the SDK's service does (linux/AGENTS.md, "Talking to the Muse"): at most one wake every 30 s; a refused or
-// missing wake (401, 403, 404) holds the next one off for 10 minutes; a limited one (429, 503) waits its
-// Retry-After, else twice the last such wait, from 30 s up to an hour. Each wait runs up to a quarter longer.
-const UNAVAILABLE_MESSAGE = "Muse isn't reachable right now. Send your message again in a moment.";
+// suspended VM has no route until something wakes it"). Retry for a while before giving up (a suspended VM can
+// take over a minute to wake), and ask Muse to wake the VM as the SDK's service does (linux/AGENTS.md, "Talking
+// to the Muse"): at most one wake every 30 s; a refused or missing wake (401, 403, 404) holds the next one off
+// for 10 minutes; a limited one (429, 503) waits its Retry-After, else twice the last such wait, from 30 s up to
+// an hour. Each wait runs up to a quarter longer. The last cause goes in the error message; the per-attempt
+// diagnostics go to the debug log only.
+const UNAVAILABLE_MESSAGE = "Muse isn't reachable right now";
 const WAKE_INTERVAL_MS = 30_000, WAKE_REFUSED_MS = 600_000, WAKE_LIMITED_MAX_MS = 3_600_000;
 const wakeHolds = new Map<string, { until: number; limited: number; refusalLogged: boolean }>();
 const jitter = (ms: number) => ms + (ms / 4) * Math.random();
@@ -270,6 +281,13 @@ function startWake(accessToken: string, vm: Vm, apiUrl: string) {
   });
 }
 
+// The Pi UI context from session_start / commands, so a long connect retry can say so in the footer instead of
+// looking like a hung turn. Stream turns get no context of their own.
+let uiCtx: any;
+function showConnectStatus(text?: string) {
+  try { uiCtx?.ui?.setStatus?.("muse-connect", text); } catch {}
+}
+
 // The transport cause behind a fetch failure ("fetch failed" alone says nothing): undici hides it in `cause`.
 const causeOf = (e: any): string => {
   const c = e?.cause;
@@ -280,34 +298,56 @@ const causeOf = (e: any): string => {
 async function connectDevice(accessToken: string, signal?: AbortSignal): Promise<MuseLink> {
   const dev = loadDevice();
   if (!dev) throw new BridgeError("auth", "This computer is not paired with Muse yet. Run /login and choose Muse Bridge.");
-  const giveUpAt = Date.now() + RETRY_MS;
-  for (;;) {
-    let vms: Vm[];
-    try { vms = await fetchVms(accessToken, dev.apiUrl, signal); }
-    catch (e: any) {
-      if (signal?.aborted) throw new Error("aborted");
-      if (e instanceof MuseHttpError && e.status === 401) throw new BridgeError("auth", AUTH_MESSAGE);
-      // A transient network failure (DNS, TLS, a reset) usually clears: retry inside the same window as a
-      // suspended VM instead of failing the turn on the first attempt.
-      if (Date.now() + 1_000 > giveUpAt) throw new BridgeError("muse", `Could not reach Muse: ${e?.message ?? e}${causeOf(e)}`);
-      log("fetch-vms-retry", `${e?.message ?? e}${causeOf(e)}`);
-      await sleep(1_000, signal);
-      continue;
-    }
-    if (!vms.length) throw new BridgeError("auth", AUTH_MESSAGE);
-    const vm = vms.find((v) => v.isDefault) ?? vms[0];
-    if (vm.state !== "SUSPENDED") {
-      try {
-        return await MuseLink.connect({ noiseHost: dev.noiseHost, vm, device: { nodeId: identityFrom(dev.mac).nodeId, displayName: dev.displayName, version: VERSION }, signal });
-      } catch (e: any) {
-        if (e?.status === 401 || e?.status === 403) throw new BridgeError("auth", AUTH_MESSAGE);
-        if (e?.status !== 502 && e?.status !== 503 && e?.status !== 504) throw new BridgeError("muse", `Could not connect to Muse: ${e?.message ?? e}`);
+  const startedAt = Date.now(), giveUpAt = startedAt + RETRY_MS;
+  const elapsedMs = () => Date.now() - startedAt;
+  let attempts = 0, lastCause = "", statusShown = false;
+  const waiting = (text: string) => { statusShown = true; showConnectStatus(`${text}… ${Math.round(elapsedMs() / 1000)}s`); };
+  try {
+    for (;;) {
+      attempts++;
+      let vms: Vm[];
+      try { vms = await fetchVms(accessToken, dev.apiUrl, signal); }
+      catch (e: any) {
+        if (signal?.aborted) throw new Error("aborted");
+        if (e instanceof MuseHttpError && e.status === 401) throw new BridgeError("auth", AUTH_MESSAGE);
+        // A transient network failure (DNS, TLS, a reset) usually clears: retry inside the same window as a
+        // suspended VM instead of failing the turn on the first attempt.
+        lastCause = `${e?.message ?? e}${causeOf(e)}`;
+        if (Date.now() + 1_000 > giveUpAt) {
+          log("connect-gave-up", { attempts, elapsedMs: elapsedMs(), lastCause });
+          throw new BridgeError("muse", `Could not reach Muse: ${lastCause}`);
+        }
+        log("fetch-vms-retry", { attempt: attempts, elapsedMs: elapsedMs(), error: lastCause });
+        waiting("Muse unreachable, retrying");
+        await sleep(1_000, signal);
+        continue;
       }
+      if (!vms.length) throw new BridgeError("auth", AUTH_MESSAGE);
+      const vm = vms.find((v) => v.isDefault) ?? vms[0];
+      let status: number | undefined;
+      if (vm.state !== "SUSPENDED") {
+        try {
+          const l = await MuseLink.connect({ noiseHost: dev.noiseHost, vm, device: { nodeId: identityFrom(dev.mac).nodeId, displayName: dev.displayName, version: VERSION }, signal });
+          if (attempts > 1) log("link-open-after-retry", { attempts, elapsedMs: elapsedMs(), lastCause });
+          return l;
+        } catch (e: any) {
+          if (e?.status === 401 || e?.status === 403) throw new BridgeError("auth", AUTH_MESSAGE);
+          if (e?.status !== 502 && e?.status !== 503 && e?.status !== 504) throw new BridgeError("muse", `Could not connect to Muse: ${e?.message ?? e}`);
+          status = e.status;
+        }
+      }
+      lastCause = status ? `HTTP ${status}` : `VM state ${vm.state || "unknown"}`;
+      log("vm-unavailable", { attempt: attempts, elapsedMs: elapsedMs(), state: vm.state, ...(status ? { status } : {}) });
+      startWake(accessToken, vm, dev.apiUrl);
+      if (Date.now() + RETRY_POLL_MS > giveUpAt) {
+        log("connect-gave-up", { attempts, elapsedMs: elapsedMs(), lastCause });
+        throw new BridgeError("muse", `${UNAVAILABLE_MESSAGE} (${lastCause} for ${Math.round(elapsedMs() / 1000)}s). Send your message again in a moment.`);
+      }
+      waiting(vm.state === "SUSPENDED" ? "Muse is waking up" : `Muse unreachable (${lastCause}), retrying`);
+      await sleep(RETRY_POLL_MS, signal);
     }
-    log("vm-unavailable", vm.state);
-    startWake(accessToken, vm, dev.apiUrl);
-    if (Date.now() + RETRY_POLL_MS > giveUpAt) throw new BridgeError("muse", UNAVAILABLE_MESSAGE);
-    await sleep(RETRY_POLL_MS, signal);
+  } finally {
+    if (statusShown) showConnectStatus(undefined);
   }
 }
 
@@ -373,7 +413,7 @@ async function exchange(threadId: string, text: string, isNew: boolean, accessTo
     const n = eventName(ev), p = ev?.payload ?? {};
     lastEventAt = Date.now();
     if (n === "agent.status") {
-      if (p.activity_text) log("status", p.activity_text);
+      if (p.activity_code) log("status", p.activity_code);
       if (typeof p.activity_code === "string") busy = !["", "online", "idle"].includes(p.activity_code);
     } else if (n === "task.status") {
       if (p.status === "running") { running = true; busy = true; finished = false; }
@@ -381,7 +421,7 @@ async function exchange(threadId: string, text: string, isNew: boolean, accessTo
     } else if (n === "approvals.snapshot") {
       const pending = Array.isArray(p.pending_approvals) ? p.pending_approvals : [];
       approval = pending.length ? String(pending[0]?.display?.title ?? pending[0]?.title ?? "an action") : "";
-      if (approval) log("approval-pending", approval);
+      if (approval) log("approval-pending", { titleBytes: encLen(approval) });
     } else if (MESSAGE_EVENTS.has(n)) {
       const id = p.message_id ?? ev?.message_id ?? p.id;
       if (typeof id !== "string" || !id || p.role === "user") return;
@@ -407,7 +447,7 @@ async function exchange(threadId: string, text: string, isNew: boolean, accessTo
     const ack = await l.sendChat(text, threadId, deviceId, signal);
     note.acked = true;
     onAck?.();
-    log("sent", { bytes: encLen(text), head: text.slice(0, 120), messageId: ack.messageId });
+    log("sent", { bytes: encLen(text), ...(DEBUG_PAYLOADS ? { head: text.slice(0, 120) } : {}), messageId: ack.messageId });
     if (!sub) sub = await l.subscribe(threadId, onEvent);
 
     const startedAt = Date.now(), waitMs = WAIT_MS[mode];
@@ -416,7 +456,7 @@ async function exchange(threadId: string, text: string, isNew: boolean, accessTo
       const all = [...replies.values()], allDone = all.every((r) => r.done);
       // Done: Muse finished the task and every message is complete; or, if the final status went missing, Muse is
       // idle with complete messages and nothing has happened for a while.
-      if (all.length && allDone && (finished || (!busy && Date.now() - lastEventAt >= SETTLE_MS))) { log("reply", current()); return current(); }
+      if (all.length && allDone && (finished || (!busy && Date.now() - lastEventAt >= SETTLE_MS))) { const text = current(); log("reply", DEBUG_PAYLOADS ? text : { bytes: encLen(text) }); return text; }
       if (finished && !all.length && Date.now() - lastEventAt >= SETTLE_MS) { log("reply-empty"); return ""; }
       await Promise.race([sleep(POLL_MS, signal), new Promise<void>((r) => (wake = r))]);
     }
@@ -723,7 +763,7 @@ function streamBridge(model: any, context: any, options?: any) {
       let reply = await send(plan.message);
       let parsed = parseReply(reply, tools);
       if (parsed.kind === "invalid") {
-        log("invalid-reply", { errors: parsed.errors, reply });
+        log("invalid-reply", { errors: parsed.errors, ...(DEBUG_PAYLOADS ? { reply } : { replyBytes: encLen(reply) }) });
         const repair = `${REMINDER}\nYour last reply was invalid and was NOT executed:\n- ${parsed.errors.join("\n- ")}\nReply again with exactly one corrected JSON object.`;
         reply = await send(repair);
         parsed = parseReply(reply, tools);
@@ -758,7 +798,7 @@ function streamBridge(model: any, context: any, options?: any) {
       }
       output.stopReason = aborted ? "aborted" : "error";
       output.errorMessage = aborted ? "Request aborted" : error instanceof BridgeError ? error.message : `Muse Bridge: ${error?.message ?? error}`;
-      log("error", output.errorMessage);
+      log("error", { kind: error?.kind ?? "unknown", messageBytes: encLen(output.errorMessage ?? "") });
       stream.push({ type: "error", reason: output.stopReason, error: output });
       stream.end();
     } finally {
@@ -887,6 +927,7 @@ function parseUsageReply(text: string): { percent: number; reset_display: string
 
 let usageChecking = false;
 async function museUsageCommand(args: string, ctx: any) {
+  uiCtx = ctx;
   const notify = (message: string, type: "info" | "warning" | "error" = "info") => { try { ctx?.ui?.notify?.(message, type); } catch {} };
   const arg = (args ?? "").trim().toLowerCase();
   if (arg && !["force", "--force", "-f"].includes(arg)) {
@@ -1024,6 +1065,7 @@ export default function (pi: any) {
   pi.on("session_start", async (event: any, ctx: any) => {
     const key = ctx.sessionManager?.getSessionFile?.() ?? `ephemeral:${process.pid}`;
     currentKey = key;
+    uiCtx = ctx;
     log("session_start", { reason: event?.reason, key });
     // Restore the usage footer from cache; never query Muse just because a session started.
     showUsage(ctx, loadState().usage);
