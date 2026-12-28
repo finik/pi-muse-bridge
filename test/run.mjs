@@ -240,10 +240,25 @@ await scenario("13b compaction (no tools): plain-text summary accepted, coding c
   const c = await turn([user("<conversation>\n[User]: first\n[Assistant]: one\n</conversation>")], { tools: [], sys: "You are a context summarization assistant." });
   const s = sent().at(-1);
   check("summary returned as text", c.msg.stopReason === "stop" && textOf(c.msg).startsWith("## Goal"), c.msg.errorMessage ?? textOf(c.msg).slice(0, 40));
-  check("sent once, to a new chat, without the JSON protocol", sent().length === 2 && s.isNew && !s.text.includes("[PI BACKEND MODE]") && s.text.includes("summarization assistant") && s.text.includes("[Assistant]: one") && threadCount() === t + 1);
+  check("sent once, to the summaries chat, without the JSON protocol", sent().length === 2 && s.isNew && !s.text.includes("[PI BACKEND MODE]") && s.text.includes("summarization assistant") && s.text.includes("[Assistant]: one") && threadCount() === t + 1);
   check("the session's coding chat state is unchanged", JSON.stringify(state().sessions) === before);
+  const t2 = threadCount();
   script(final("summary text")); const j = await turn([user("go")], { tools: [], sys: "summarize" });
   check("a protocol-shaped reply is unwrapped", textOf(j.msg) === "summary text", textOf(j.msg));
+  const s2 = sent().at(-1);
+  check("later summaries reuse the one summaries chat, marked as a new request", threadCount() === t2 && !s2.isNew && s2.text.startsWith("[NEW REQUEST]") && s2.thread === s.thread, `${t2}->${threadCount()}`);
+});
+
+await scenario("13c a failed turn after a good one resyncs the same chat", async () => {
+  await session("s13c"); script(final("one"));
+  const m = [user("first")]; const r = await turn(m); m.push(r.msg, user("second"));
+  const t = threadCount(), sid = sent().at(-1).thread;
+  script("still nope", "nope again");
+  const bad = await turn(m);
+  check("turn failed", bad.msg.stopReason === "error", bad.msg.errorMessage);
+  script(final("recovered")); const ok = await turn(m); const last = sent().at(-1);
+  check("no new chat: context resent into the same one", threadCount() === t && last.thread === sid && !last.isNew && last.text.includes("[PI CONTEXT RESYNC]") && last.text.includes("second"), `${t}->${threadCount()}`);
+  check("answer returned", textOf(ok.msg) === "recovered");
 });
 
 await scenario("14 /new starts a new side chat", async () => {

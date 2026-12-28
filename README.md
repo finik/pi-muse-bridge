@@ -217,6 +217,10 @@ restarts, so resuming a Pi session continues in the same chats. Two Pi sessions 
 Muse chat is never touched. A gadget can't list or archive chats, so a chat Muse Bridge stops using (after `/new`,
 for example) is simply left as it is.
 
+Pi's compaction and branch summaries ask the model for plain text with no tools. Those requests go to one
+separate summaries chat shared by all sessions, each marked as independent of the earlier ones, so neither the
+session's chats nor your Muse app gain a chat per compaction.
+
 Chat and coding keep separate side chats, so the coding protocol never leaks into a conversation. When you switch
 models mid-session, the other side is told what happened in between: the coding chat gets your chat messages and
 Muse's chat replies as plain context, and the chat gets your messages and Muse's final coding answers, without
@@ -261,7 +265,7 @@ confirmations.
 3. **Pi's tool schemas**, so Muse knows which tools exist and what arguments they take.
 4. **Your message.**
 
-This is sent again only when a fresh coding chat starts (after `/new`, or when the chat has to be resynced).
+This is sent again only when a fresh coding chat starts (after `/new`, or when a chat that never completed a turn is replaced).
 
 **One reply, one JSON object.** Muse works one step per reply, and a task takes as many steps as it needs: Pi runs
 each requested tool and sends back the result, until Muse gives its final answer.
@@ -292,8 +296,8 @@ the two sides no longer match:
 | Event in Pi | What Muse Bridge does |
 |---|---|
 | `/compact` | Sends a `[PI CONTEXT RESYNC]` message with the compacted context into the **same** chat |
-| `/new`, a fork, or any context that no longer matches the chat | Starts a **new** chat, primes it, and sends the current context |
-| Abort, timeout, or an error after a message was sent | The next turn starts a fresh chat: Muse may already have seen a message Pi will resend |
+| `/new` or a fork (a new Pi session) | Starts a **new** chat, primes it, and sends the current context |
+| Abort, timeout, an error after a message was sent, or a context that no longer matches the chat | The next turn sends a `[PI CONTEXT RESYNC]` with the current context into the **same** chat (a chat that never completed a turn is replaced instead) |
 | Resume after restarting Pi | Reuses the recorded chat |
 
 **Message size.** Every outgoing message is kept under 200,000 bytes (UTF-8 JSON), and a single tool result under

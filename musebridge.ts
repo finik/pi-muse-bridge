@@ -93,14 +93,14 @@ interface SessionState {
   sentCount: number; // Pi messages already reflected in the Muse thread, including our last reply
   lastFp: string; // fingerprint of the last Pi message we sent
   toolsFp: string; // fingerprint of the tool list the agent was last told about
-  dirty: boolean; // a failure or abort may have left the thread diverged: the next turn starts a new one
+  dirty: boolean; // a failure or abort may have left the thread diverged: the next turn resyncs it
   resync: boolean; // Pi compacted: the next turn resyncs the same thread
   interrupted?: boolean; // chat only: a turn was cut off after its message may have reached Muse; the next message says so
   interruptedText?: string; // that message's words, quoted in the next message in case they never reached Muse
   interruptedBy?: "abort" | "failure"; // user abort vs timeout/drop: whether Muse's earlier answer may be unseen
   updated: string;
 }
-interface State { sessions: Record<string, SessionState> }
+interface State { sessions: Record<string, SessionState>; summaryThread?: string } // summaryThread: the one chat for compaction summaries
 
 function loadState(): State {
   try { return JSON.parse(readFileSync(STATE_FILE, "utf8")); } catch { return { sessions: {} }; }
@@ -547,7 +547,7 @@ Rules:
 Tools available (JSON schema):
 `;
 
-const RESYNC_HEAD = "[PI CONTEXT RESYNC] The earlier conversation was compacted. Treat the following as the authoritative current context, replacing anything it contradicts. Respond to its final item according to the protocol.\n";
+const RESYNC_HEAD = "[PI CONTEXT RESYNC] Pi's conversation changed (it was compacted, or a turn was interrupted). Treat the following as the authoritative current context, replacing anything it contradicts. Respond to its final item according to the protocol.\n";
 const CONTEXT_HEAD = "[PI CONTEXT] Current conversation so far; respond to its final item according to the protocol.\n";
 const PRIME_ACK = '\n\nReply now with {"type":"final","text":"ready"} only.';
 
@@ -628,8 +628,11 @@ async function planTurn(t: TurnInput): Promise<TurnPlan> {
     return { threadId: st.threadId, isNew: false, message: REMINDER + "\n" + toolsUpdate + fitMiddle(deltaText(delta), MSG_CAP - encLen(t.toolsText) - 500) };
   }
 
-  if (st && !st.dirty && st.resync) {
-    return { threadId: st.threadId, isNew: false, message: REMINDER + "\n" + RESYNC_HEAD + serializeContext(messages, MSG_CAP - 2_000) };
+  // Out of step (Pi compacted, a turn failed or was aborted, the history was edited): resend the context into the
+  // same chat rather than leave it behind for a new one. Only a chat that has completed a turn is known to exist.
+  if (st && st.sentCount > 0) {
+    const toolsUpdate = st.toolsFp !== t.toolsFp ? "[PI TOOLS UPDATE] " + t.toolsText + "\n" : "";
+    return { threadId: st.threadId, isNew: false, message: REMINDER + "\n" + toolsUpdate + RESYNC_HEAD + serializeContext(messages, MSG_CAP - encLen(toolsUpdate) - 2_000) };
   }
 
   // New side chat (a fresh id creates it): prime it with Pi's system prompt, the protocol and the tool schemas,
@@ -718,8 +721,12 @@ function guardWorkingDirectory() {
 
 async function plainTurn(stream: any, output: any, messages: any[], systemPrompt: string, accessToken: string, signal: AbortSignal | undefined, note: { sent: boolean }) {
   const body = messages.map((m) => (m.role === "user" ? textOf(m.content) : m.role === "assistant" ? assistantText(m) : "")).filter(Boolean).join("\n\n");
-  const message = fitMiddle((systemPrompt ? systemPrompt + "\n\n" : "") + body, MSG_CAP);
-  const reply = await exchange(randomUUID(), message, true, accessToken, signal, note);
+  // All of them share one chat; each request stands alone.
+  const known = loadState().summaryThread, threadId = known ?? randomUUID();
+  const head = known ? "[NEW REQUEST] Independent of every earlier message in this chat: ignore them and answer only this.\n\n" : "";
+  const message = fitMiddle(head + (systemPrompt ? systemPrompt + "\n\n" : "") + body, MSG_CAP);
+  const reply = await exchange(threadId, message, !known, accessToken, signal, note);
+  if (!known) mutateState((all) => { all.summaryThread = threadId; });
   const obj = extractJson(reply); // the chat may still answer in the protocol's shape
   const text = obj?.type === "final" && typeof obj.text === "string" && reply.trim().startsWith("{") ? obj.text : reply;
   output.usage.input = Math.ceil(encLen(message) / 4);
@@ -753,8 +760,8 @@ function streamBridge(model: any, context: any, options?: any) {
       const tools: any[] = sys.tools;
       const messages: any[] = sys.messages;
       const systemPrompt: string = sys.systemPrompt;
-      // No tools (Pi's compaction and branch summaries): a one-off request whose answer is plain text. It goes to a
-      // fresh side chat without the JSON protocol and leaves the session's coding chat as it is.
+      // No tools (Pi's compaction and branch summaries): a one-off request whose answer is plain text. It goes to the
+      // summaries chat without the JSON protocol and leaves the session's coding chat as it is.
       if (!tools.length) return await plainTurn(stream, output, messages, systemPrompt, accessToken, signal, note);
 
       const toolsText = toolsJson(tools);
@@ -802,7 +809,7 @@ function streamBridge(model: any, context: any, options?: any) {
     } catch (error: any) {
       const aborted = !!signal?.aborted || error?.message === "aborted";
       // The agent may already hold our message: the coding thread no longer matches Pi's context, so the next turn
-      // starts fresh. A chat carries on in the same side chat; chatTurn marks it interrupted itself, with the
+      // resyncs it. A chat carries on in the same side chat; chatTurn marks it interrupted itself, with the
       // interrupted message's words. A failure before the send was attempted leaves the message unsent, and the
       // retry sends it plain.
       if (note.sent && error?.kind !== "auth" && mode === "coding") {
