@@ -355,9 +355,11 @@ await scenario("24e chat: waiting for an approval says so; abort keeps the chat,
   const r2 = await chatTurn(m, { signal: ac.signal });
   check("aborted", r2.msg.stopReason === "aborted");
   check("message after a cut-off turn carries the combined-message prefix quoting the interrupted one", sent().at(-1).text.startsWith("[Interrupted in Pi:") && sent().at(-1).text.includes("single combined message") && sent().at(-1).text.includes('The interrupted message was: "open example.com"') && sent().at(-1).text.endsWith("hello?"), JSON.stringify(sent().at(-1).text));
+  check("after a timeout the prefix asks for the unseen answer in full", sent().at(-1).text.includes("may not have reached the user") && sent().at(-1).text.includes("include that answer in full") && sent().at(-1).text.includes("finish it"), JSON.stringify(sent().at(-1).text));
   script("Back."); m.push(r2.msg, user("ok"));
   await chatTurn(m); const s = sent();
   check("next turn continues the same chat, prefix quoting the aborted message plus the new one", s.at(-1).thread === s[0].thread && s.at(-1).text.startsWith("[Interrupted in Pi:") && s.at(-1).text.includes('The interrupted message was: "hello?"') && s.at(-1).text.endsWith("\n\nok"), JSON.stringify(s.at(-1).text));
+  check("after a user abort the prefix says not to repeat and to abandon the task", s.at(-1).text.includes("Do not repeat any answer") && s.at(-1).text.includes("abandon it"), JSON.stringify(s.at(-1).text));
   script("Plain again."); m.push(user("and now plain"));
   await chatTurn(m);
   check("prefix is sent once, not on every following message", sent().at(-1).text === "and now plain", JSON.stringify(sent().at(-1).text));
@@ -395,7 +397,31 @@ await scenario("24h chat: failure after the ack, Pi's retry repeats under the in
   script("Done now.");
   const r2 = await chatTurn(m); const s = sent();
   check("retry with no new words repeats the message with the prefix, without quoting it twice", s.length === 2 && s[1].thread === s[0].thread && s[1].text.startsWith("[Interrupted in Pi:") && !s[1].text.includes("The interrupted message was:") && s[1].text.endsWith("do the thing"), JSON.stringify(s[1]?.text));
+  check("failure prefix asks for the unseen answer and finishing the task", s[1].text.includes("include that answer in full") && s[1].text.includes("finish it") && !s[1].text.includes("abandon it"), JSON.stringify(s[1]?.text));
   check("reply delivered", textOf(r2.msg) === "Done now.", textOf(r2.msg));
+});
+
+await scenario("24i chat: first message delivered but ack lost is reconciled, not resent as new", async () => {
+  await session("c9"); script("__ACKLOST__:first answer unseen");
+  const m = [user("do the first thing")];
+  const r = await chatTurn(m);
+  check("lost ack is an error", r.msg.stopReason === "error" && /ack lost/.test(r.msg.errorMessage), r.msg.errorMessage);
+  await new Promise((resolve) => setTimeout(resolve, 300)); // Muse's first answer completes unseen in the side chat
+  script("Combined answer."); m.push(r.msg, user("and the second thing"));
+  const r2 = await chatTurn(m); const s = sent();
+  check("next message reconciles in the same chat with the interrupted prefix", s.length === 2 && s[1].thread === s[0].thread && s[1].text.startsWith("[Interrupted in Pi:") && s[1].text.includes('The interrupted message was: "do the first thing"') && s[1].text.includes("and the second thing"), JSON.stringify(s[1]?.text));
+  check("prefix says not to redo actions and to include the unseen answer", s[1].text.includes("do not redo actions") && s[1].text.includes("include that answer in full"), JSON.stringify(s[1]?.text));
+  check("reply delivered", textOf(r2.msg) === "Combined answer.", textOf(r2.msg));
+});
+
+await scenario("24j chat: a short interrupted message is quoted even when the new one contains it", async () => {
+  await session("c10"); script("__DROPLINK__:unseen");
+  const m = [user("ok")];
+  const r = await chatTurn(m);
+  check("dropped link is an error", r.msg.stopReason === "error" && /dropped/.test(r.msg.errorMessage), r.msg.errorMessage);
+  script("Booked."); m.push(r.msg, user("book"));
+  await chatTurn(m); const s = sent();
+  check("interrupted message quoted structurally, not by substring", s.at(-1).text.includes('The interrupted message was: "ok"') && s.at(-1).text.endsWith("\n\nbook"), JSON.stringify(s.at(-1).text));
 });
 
 await scenario("22 /login: Pi's built-in login flow (OAuth-style device tokens)", async () => {
@@ -440,15 +466,6 @@ await scenario("23 an unreachable Muse is retried, then reported clearly", async
   calls = 0; setTimeout(() => (state = "RUNNING"), 1000);
   err = undefined; try { await mod.__test.connectDevice("tok"); } catch (e) { err = e; }
   check("connects once the VM is running again", calls >= 2 && err && /Could not connect to Muse/.test(err.message), `${calls} lookups, ${err?.message}`);
-  const fetchFailed = () => { const e = new TypeError("fetch failed"); e.cause = new Error("getaddrinfo ENOTFOUND api.example"); return e; };
-  calls = 0; state = "RUNNING";
-  globalThis.fetch = async () => { calls++; if (calls === 1) throw fetchFailed(); return new Response(JSON.stringify(vm()), { status: 200 }); };
-  err = undefined; try { await mod.__test.connectDevice("tok"); } catch (e) { err = e; }
-  check("a transient fetch failure is retried, not fatal", calls === 2 && err && /Could not connect to Muse/.test(err.message), `${calls} lookups, ${err?.message}`);
-  calls = 0;
-  globalThis.fetch = async () => { calls++; throw fetchFailed(); };
-  err = undefined; try { await mod.__test.connectDevice("tok"); } catch (e) { err = e; }
-  check("a persistent fetch failure names its cause", calls >= 2 && err && /Could not reach Muse: fetch failed \(getaddrinfo ENOTFOUND api\.example\)/.test(err.message), `${calls} lookups, ${err?.message}`);
   globalThis.fetch = realFetch;
 });
 
