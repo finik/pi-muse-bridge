@@ -495,7 +495,7 @@ function extractJson(text: string): any | undefined {
 
 type Parsed =
   | { kind: "final"; text: string }
-  | { kind: "tool"; name: string; args: Record<string, any> }
+  | { kind: "tool"; name: string; args: Record<string, any>; text?: string }
   | { kind: "invalid"; errors: string[] };
 
 const invalid = (...errors: string[]): Parsed => ({ kind: "invalid", errors });
@@ -512,9 +512,10 @@ function parseReply(text: string, tools: any[]): Parsed {
     return invalid(`Unknown tool ${JSON.stringify(obj.name)}. Available tools: ${tools.map((t) => t.name).join(", ")}.`);
   }
   if (!obj.arguments || typeof obj.arguments !== "object" || Array.isArray(obj.arguments)) return invalid('"arguments" must be a JSON object.');
+  if (obj.text !== undefined && typeof obj.text !== "string") return invalid('"text" must be a string when present.');
   try {
     const args = validateToolCall(tools, { type: "toolCall", id: "bridge-check", name: obj.name, arguments: obj.arguments });
-    return { kind: "tool", name: obj.name, args: args ?? obj.arguments };
+    return { kind: "tool", name: obj.name, args: args ?? obj.arguments, text: obj.text?.trim() ? obj.text : undefined };
   } catch (e: any) {
     return invalid(String(e?.message ?? e).slice(0, 600));
   }
@@ -541,6 +542,10 @@ Rules:
   {"type":"tool_call","name":"<one of the tools below>","arguments":{...}}
   or:
   {"type":"final","text":"<answer for the user>"}
+- A tool_call may carry an optional "text" field, shown to the user before
+  the tool runs. Use it for updates in the style of a coding agent: what
+  you already know, a rough plan, what you have checked and what remains.
+  Do not narrate every single tool call; omit "text" when it adds nothing.
 - One tool call per reply. After Pi runs it, you will receive the result
   and may then request the next step.
 - Arguments must validate against the tool's JSON schema. Required fields
@@ -780,7 +785,7 @@ function streamBridge(model: any, context: any, options?: any) {
       output.usage.totalTokens = output.usage.input + output.usage.output;
 
       if (parsed.kind === "final") emitText(stream, output, parsed.text.length ? parsed.text : "(the Muse agent returned an empty answer)");
-      else emitToolCall(stream, output, parsed.name, parsed.args);
+      else { if (parsed.text) emitText(stream, output, parsed.text); emitToolCall(stream, output, parsed.name, parsed.args); }
 
       updateSession(key, (s) => Object.assign(s, {
         sentCount: messages.length + 1, lastFp: fingerprint(messages[messages.length - 1]), toolsFp, dirty: false, resync: false, updated: new Date().toISOString(),
@@ -854,24 +859,26 @@ async function chatTurn(stream: any, output: any, key: string, messages: any[], 
 
 // The reply arrives whole (there is no token streaming), so it is replayed to Pi in a few chunks.
 function emitText(stream: any, output: any, text: string) {
+  const contentIndex = output.content.length;
   output.content.push({ type: "text", text: "" });
-  stream.push({ type: "text_start", contentIndex: 0, partial: output });
+  stream.push({ type: "text_start", contentIndex, partial: output });
   for (let i = 0; i < text.length; i += TEXT_CHUNK) {
     const delta = text.slice(i, i + TEXT_CHUNK);
-    output.content[0].text += delta;
-    stream.push({ type: "text_delta", contentIndex: 0, delta, partial: output });
+    output.content[contentIndex].text += delta;
+    stream.push({ type: "text_delta", contentIndex, delta, partial: output });
   }
-  stream.push({ type: "text_end", contentIndex: 0, content: text, partial: output });
+  stream.push({ type: "text_end", contentIndex, content: text, partial: output });
   output.stopReason = "stop";
 }
 
 function emitToolCall(stream: any, output: any, name: string, args: Record<string, any>) {
   const id = `mb_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const contentIndex = output.content.length;
   output.content.push({ type: "toolCall", id, name, arguments: {} });
-  stream.push({ type: "toolcall_start", contentIndex: 0, partial: output });
-  stream.push({ type: "toolcall_delta", contentIndex: 0, delta: JSON.stringify(args), partial: output });
-  output.content[0].arguments = args;
-  stream.push({ type: "toolcall_end", contentIndex: 0, toolCall: { type: "toolCall", id, name, arguments: args }, partial: output });
+  stream.push({ type: "toolcall_start", contentIndex, partial: output });
+  stream.push({ type: "toolcall_delta", contentIndex, delta: JSON.stringify(args), partial: output });
+  output.content[contentIndex].arguments = args;
+  stream.push({ type: "toolcall_end", contentIndex, toolCall: { type: "toolCall", id, name, arguments: args }, partial: output });
   output.stopReason = "toolUse";
 }
 
