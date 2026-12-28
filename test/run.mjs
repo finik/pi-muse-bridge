@@ -28,6 +28,11 @@ const model = { api: "musebridge", provider: "muse", id: "muse-coding" };
 const chatModel = { api: "musebridge", provider: "muse", id: "muse-chat" };
 const fake = fakeMuse();
 
+const uiLog = { notify: [], status: [] };
+const fakeUi = () => ({
+  notify: (message, type) => uiLog.notify.push({ message, type }),
+  setStatus: (key, text) => uiLog.status.push({ key, text }),
+});
 async function load(tag) {
   const mod = await import(`../musebridge.ts?${tag}`);
   const handlers = {}; let provider;
@@ -55,14 +60,14 @@ async function turn(messages, { tools = TOOLS, signal, sys = SYS, h = H, apiKey 
   return { events, msg: end, secs: ((Date.now() - t0) / 1000).toFixed(1) };
 }
 async function session(name, reason = "startup", h = H) {
-  await h.handlers.session_start({ reason }, { sessionManager: { getSessionFile: () => join(tmp, name + ".jsonl") } });
+  await h.handlers.session_start({ reason }, { sessionManager: { getSessionFile: () => join(tmp, name + ".jsonl") }, ui: fakeUi() });
 }
 
 let pass = 0, fail = 0;
 function check(label, ok, detail = "") { (ok ? pass++ : fail++); console.log(`   ${ok ? "PASS" : "FAIL"} ${label}${detail ? "  -> " + detail : ""}`); }
 async function scenario(name, fn) {
   console.log(`\n## ${name}`);
-  clearSent();
+  clearSent(); uiLog.notify.length = 0; uiLog.status.length = 0;
   try { await fn(); } catch (e) { fail++; console.log("   FAIL exception:", e?.stack ?? e); }
 }
 const textOf = (msg) => msg.content.filter((c) => c.type === "text").map((c) => c.text).join("");
@@ -461,6 +466,12 @@ await scenario("23 an unreachable Muse is retried, then reported clearly", async
   try { await mod.__test.connectDevice("tok"); } catch (e) { err = e; }
   check("keeps checking while the VM is suspended", calls >= 2 && Date.now() - t0 >= 2500, `${calls} lookups in ${Date.now() - t0}ms`);
   check("then says Muse isn't reachable", err && /isn't reachable/.test(err.message), err?.message);
+  check("the error names the last cause", err && /VM state SUSPENDED for \d+s/.test(err.message), err?.message);
+  const connectStatus = uiLog.status.filter((s) => s.key === "muse-connect");
+  check("the footer showed the wait, then cleared", connectStatus.some((s) => /waking up/.test(s.text ?? "")) && connectStatus.at(-1)?.text === undefined, JSON.stringify(connectStatus));
+  const debugLog = readFileSync(join(stateDir, "debug.log"), "utf8");
+  check("debug log has per-attempt diagnostics", /vm-unavailable .*SUSPENDED/.test(debugLog) && /connect-gave-up .*VM state SUSPENDED/.test(debugLog));
+  check("debug log holds no message text", !/"head"/.test(debugLog) && /reply \{"bytes":\d+\}/.test(debugLog));
   check("asks Muse to wake the VM once, as the SDK does", wakes.length === 1 && wakes[0].body === '{"vm_id":"v1"}' && wakes[0].auth === "Bearer tok", JSON.stringify(wakes));
   try { await mod.__test.connectDevice("tok"); } catch {}
   check("a refused wake (401) holds the next one off", wakes.length === 1, `${wakes.length} wakes`);
@@ -468,6 +479,27 @@ await scenario("23 an unreachable Muse is retried, then reported clearly", async
   err = undefined; try { await mod.__test.connectDevice("tok"); } catch (e) { err = e; }
   check("connects once the VM is running again", calls >= 2 && err && /Could not connect to Muse/.test(err.message), `${calls} lookups, ${err?.message}`);
   globalThis.fetch = realFetch;
+  // Debug can live in config.json instead of the shell environment; the env var, when set, wins.
+  writeFileSync(join(stateDir, "config.json"), JSON.stringify({ debug: true }));
+  delete process.env.MUSEBRIDGE_DEBUG;
+  let logBytes = readFileSync(join(stateDir, "debug.log"), "utf8").length;
+  await session("cfg-on", "startup", await load("cfg-on"));
+  check("config.json debug:true enables the log without the env var", readFileSync(join(stateDir, "debug.log"), "utf8").length > logBytes);
+  process.env.MUSEBRIDGE_DEBUG = "0";
+  logBytes = readFileSync(join(stateDir, "debug.log"), "utf8").length;
+  await session("cfg-off", "startup", await load("cfg-off"));
+  check("MUSEBRIDGE_DEBUG=0 overrides config.json", readFileSync(join(stateDir, "debug.log"), "utf8").length === logBytes);
+  // Payload logging is opt-in only, and implies debug logging.
+  writeFileSync(join(stateDir, "config.json"), JSON.stringify({ debugPayloads: true }));
+  delete process.env.MUSEBRIDGE_DEBUG;
+  const hp = await load("cfg-payload");
+  await session("cfg-payload", "startup", hp);
+  script("payload-reply-marker");
+  await turn([user("payload-request-marker")], { h: hp, model: chatModel });
+  const payloadLog = readFileSync(join(stateDir, "debug.log"), "utf8");
+  check("debugPayloads logs sent head and reply text", payloadLog.includes("payload-request-marker") && payloadLog.includes("payload-reply-marker"));
+  process.env.MUSEBRIDGE_DEBUG = "1";
+  writeFileSync(join(stateDir, "config.json"), JSON.stringify({ debug: false }));
 });
 
 await scenario("25 /new and dead ephemeral sessions are forgotten", async () => {
