@@ -55,7 +55,7 @@ export function fakeMuse() {
         else if (step.startsWith("__MULTI__:")) { const [a, b] = step.slice(10).split("|||"); message(a, d); message(b, d + 400); at(d + 500, completed); }
         else if (step.startsWith("__NOSTATUS__:")) { message(step.slice(13), d); at(d + 10, () => emit(sid, "agent.status", { activity_code: "online" })); }
         else {
-          if (step.startsWith("__DROPLINK__:")) { reply = step.slice(13); at(20, () => link.close(new Error("dropped"))); }
+          if (step.startsWith("__DROPLINK__:")) { reply = step.slice(13); at(20, () => link.close(new Error("Muse control stream reset: server-reason-marker"))); }
           message(reply, d, { split: true }); at(d + 10, completed);
         }
         return { messageId, sessionId: sid };
