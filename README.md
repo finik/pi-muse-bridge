@@ -284,6 +284,10 @@ each requested tool and sends back the result, until Muse gives its final answer
 {"type":"final","text":"<answer for the user>"}
 ```
 
+A `tool_call` may also carry a `"text"` field: an update shown to you before the tool runs — what Muse already
+knows, its rough plan, what it has checked and what remains — so a long task reports progress between steps
+instead of only at the end.
+
 Replies are parsed defensively: Muse Bridge takes the first complete JSON object in the text (code fences and stray
 prose are tolerated) and checks that `type` is `tool_call` or `final`, that the tool is one Pi currently offers,
 and that the arguments validate against its schema with the validator that ships with Pi. An invalid reply gets
