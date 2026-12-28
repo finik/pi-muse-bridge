@@ -6,7 +6,7 @@
 // an encrypted handshake with it (protocol v5, community mode), and hands over device tokens. The Bluetooth radio
 // is driven by a tiny platform helper (ble-helper.swift on macOS, ble-helper-linux.py on Linux); everything
 // else happens here.
-import { spawn, execFileSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, execFile, execFileSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createCipheriv, createDecipheriv, createECDH, createHash, createHmac, hkdfSync, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -345,11 +345,17 @@ const INFO_PLIST = `<?xml version="1.0" encoding="UTF-8"?>
 
 export interface HelperCommand { command: string; args: string[] }
 
-function linuxHelper(): HelperCommand {
+async function linuxHelper(signal?: AbortSignal): Promise<HelperCommand> {
   const script = join(here, "ble-helper-linux.py");
   try {
-    execFileSync("python3", [script, "--check"], { stdio: ["ignore", "pipe", "pipe"], timeout: 10_000 });
+    await new Promise<void>((resolve, reject) => {
+      execFile("python3", [script, "--check"], { timeout: 10_000, signal }, (error, stdout, stderr) => {
+        if (error) reject(Object.assign(error, { stdout, stderr }));
+        else resolve();
+      });
+    });
   } catch (e: any) {
+    if (signal?.aborted) throw new Error("Pairing cancelled.");
     if (e?.code === "ENOENT") {
       throw new Error("Python 3 was not found. Install the Linux Bluetooth dependencies with `sudo apt install bluez python3 python3-dbus python3-gi`, then run /login again.");
     }
@@ -371,8 +377,9 @@ function linuxHelper(): HelperCommand {
  * Prepare the platform Bluetooth helper. On macOS, compile ble-helper.swift once per source version into
  * `binDir`; on Linux, preflight the BlueZ helper script. `platform` is injectable for tests.
  */
-export function ensureHelper(binDir: string, onProgress: (m: string) => void, platform: string = process.platform): HelperCommand {
-  if (platform === "linux") return linuxHelper();
+export async function ensureHelper(binDir: string, onProgress: (m: string) => void, platform: string = process.platform,
+  signal?: AbortSignal): Promise<HelperCommand> {
+  if (platform === "linux") return linuxHelper(signal);
   if (platform !== "darwin") throw new Error("Pairing over Bluetooth is only supported on macOS and Linux for now.");
   const src = join(here, "ble-helper.swift");
   const hash = createHash("sha256").update(readFileSync(src)).update(INFO_PLIST).digest("hex").slice(0, 12);
@@ -436,7 +443,9 @@ export interface PairOptions {
 
 /** Advertise until the Muse app pairs this computer; resolves with the device tokens. */
 export async function pairOverBluetooth(o: PairOptions): Promise<Provisioned> {
-  const helperCommand = o.helperCommand ?? ensureHelper(o.binDir, (m) => o.notify("progress", m));
+  if (o.signal.aborted) throw new Error("Pairing cancelled.");
+  const helperCommand = o.helperCommand ?? await ensureHelper(o.binDir, (m) => o.notify("progress", m), process.platform, o.signal);
+  if (o.signal.aborted) throw new Error("Pairing cancelled.");
   return new Promise<Provisioned>((resolve, reject) => {
     let settled = false, provisioned: Provisioned | undefined;
     const session = new PairingSession(o.identity, o.version, o.sdkToken);
@@ -450,10 +459,17 @@ export async function pairOverBluetooth(o: PairOptions): Promise<Provisioned> {
     };
     const onAbort = () => finish(new Error("Pairing cancelled."));
     const timer = setTimeout(() => finish(new Error("Pairing timed out: the Muse app did not finish within 10 minutes. Run /login to try again.")), o.timeoutMs ?? 600_000);
+    let phoneConnected = false;
     const helper = new BleHelper(helperCommand, o.identity.bleName, (ev) => {
       if (ev.ev === "write") controller.onWrite(Buffer.from(ev.data, "base64"));
-      else if (ev.ev === "subscribed") o.notify("progress", "The Muse app connected over Bluetooth...");
-      else if (ev.ev === "unsubscribed") controller.onDisconnect();
+      else if (ev.ev === "subscribed") {
+        // The Linux helper repeats this event when it learns the negotiated MTU; only the first one is a connection.
+        if (!phoneConnected) o.notify("progress", "The Muse app connected over Bluetooth...");
+        phoneConnected = true;
+      } else if (ev.ev === "unsubscribed") {
+        phoneConnected = false;
+        controller.onDisconnect();
+      }
       else if (ev.ev === "advertising") {
         o.notify("info", `Ready to pair. On your phone, in the Muse app: Settings > Devices, turn on Developer mode, tap Add Device (+), choose "${o.identity.bleName}", continue past the community-device notice, and pick the network it shows (no password needed). Keep this window open; it stays ready for 10 minutes.`);
       } else if (ev.ev === "state") {

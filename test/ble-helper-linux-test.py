@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Unit checks for muse/ble-helper-linux.py that need no Bluetooth hardware.
 
-Stubs dbus/gi before loading the helper, then checks the ExchangeMTU parser
-and the JSON-lines notify/write plumbing. Run by test/run.mjs; also runnable
-directly: python3 test/ble-helper-linux-test.py
+Stubs dbus/gi before loading the helper, then checks the ExchangeMTU parser,
+the JSON-lines notify/write plumbing, and adapter power restoration. Run by
+test/run.mjs; also runnable directly: python3 test/ble-helper-linux-test.py
 """
 
 import base64
@@ -184,6 +184,63 @@ def main():
         events == [{"ev": "unsubscribed"}] and bridge._pending == [] and bridge._mtu == helper.ASSUMED_MTU,
         repr(events),
     )
+
+    # Adapter power: only undo a power-on the helper itself performed.
+    class FakeAdapter(object):
+        def __init__(self, powered):
+            self.values = {"Alias": "old-name", "Pairable": True, "Powered": powered}
+            self.sets = []
+
+        def Get(self, interface, key):
+            return self.values[key]
+
+        def Set(self, interface, key, value):
+            self.sets.append((key, value))
+            self.values[key] = value
+
+        def UnregisterAdvertisement(self, path):
+            pass
+
+        def UnregisterApplication(self, path):
+            pass
+
+    class FakeBus(object):
+        def get_object(self, service, path):
+            return object()
+
+    original_system_bus = helper.dbus.SystemBus
+    original_interface = helper.dbus.Interface
+    original_le_adapters = helper.le_adapters
+    try:
+        helper.dbus.SystemBus = lambda: FakeBus()
+        helper.le_adapters = lambda bus, again=False: ["/org/bluez/hci0"]
+        for initially_powered, user_turns_off, expected in (
+            (False, False, False),  # helper turned it on, so helper turns it off
+            (True, False, True),    # it was already on, so leave it on
+            (True, True, False),    # user turned it off; never turn it back on
+        ):
+            adapter = FakeAdapter(initially_powered)
+            helper.dbus.Interface = lambda obj, iface, adapter=adapter: adapter
+            powered_bridge = helper.BleHelper("MuseGadgetTEST")
+            with redirect_stdout(io.StringIO()):
+                powered_bridge.open()
+            if user_turns_off:
+                adapter.values["Powered"] = False
+            powered_bridge._teardown()
+            if initially_powered:
+                ok = adapter.values["Powered"] is expected and ("Powered", False) not in adapter.sets[1:]
+            else:
+                ok = adapter.values["Powered"] is expected and adapter.sets[-1] == ("Powered", False)
+            failures += check(
+                "adapter power restored only after helper power-on (initial=%s, user_off=%s)"
+                % (initially_powered, user_turns_off),
+                ok,
+                repr(adapter.sets),
+            )
+    finally:
+        helper.dbus.SystemBus = original_system_bus
+        helper.dbus.Interface = original_interface
+        helper.le_adapters = original_le_adapters
 
     print("ble-helper-linux: %s" % ("all checks passed" if not failures else "%d failed" % failures))
     return 1 if failures else 0

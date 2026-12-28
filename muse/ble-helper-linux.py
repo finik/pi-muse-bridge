@@ -359,6 +359,7 @@ class BleHelper(object):
         self._bus = None
         self._adapter_path = ""
         self._saved_adapter = {}
+        self._powered_by_helper = False
         self._tx = None
         self._objects = ()
 
@@ -380,6 +381,7 @@ class BleHelper(object):
             adapter = dbus.Interface(bus.get_object(BLUEZ_SERVICE, path), DBUS_PROP_IFACE)
             try:
                 saved = dict((k, adapter.Get(ADAPTER_IFACE, k)) for k in ("Alias", "Pairable"))
+                was_powered = bool(adapter.Get(ADAPTER_IFACE, "Powered"))
                 adapter.Set(ADAPTER_IFACE, "Powered", dbus.Boolean(True))
             except dbus.exceptions.DBusException as exc:
                 if exc.get_dbus_name() in _ADAPTER_GONE:
@@ -391,6 +393,7 @@ class BleHelper(object):
                 blocks.append(bluetooth_block(path))
                 continue
             self._adapter_path, self._saved_adapter = path, saved
+            self._powered_by_helper = not was_powered
             emit({"ev": "state", "state": "poweredOn"})
             return
         message = None
@@ -517,6 +520,13 @@ class BleHelper(object):
         for key, value in self._saved_adapter.items():
             try:
                 adapter.Set(ADAPTER_IFACE, key, value)
+            except dbus.exceptions.DBusException:
+                pass
+        if self._powered_by_helper:
+            # Only undo our own power-on; never power an adapter back on after the user turned it off.
+            try:
+                adapter.Set(ADAPTER_IFACE, "Powered", dbus.Boolean(False))
+                self._powered_by_helper = False
             except dbus.exceptions.DBusException:
                 pass
 
@@ -647,11 +657,14 @@ def main(argv):
         return 0
     helper = BleHelper(argv[1])
     try:
-        helper.open()
-        helper.run()
-    except BluetoothUnavailable as exc:
-        emit_error(str(exc))
-        return 1
+        try:
+            helper.open()
+            helper.run()
+        except BluetoothUnavailable as exc:
+            emit_error(str(exc))
+            return 1
+    finally:
+        helper._teardown()
     return 0
 
 
