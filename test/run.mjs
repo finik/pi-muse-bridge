@@ -553,8 +553,8 @@ await scenario("31 current Pi normalized transcript (system messages carry promp
   await session("s31"); script(final("Normalized transcript works."));
   const bash = TOOLS.find((t) => t.name === "bash");
   const messages = [
-    { role: "system", content: SYS, sections: { extra: "Current section marker.", stale: "Stale section marker." }, toolsAdded: TOOLS, timestamp: 0 },
-    { role: "system", content: "", sections: { stale: null }, toolsRemoved: [{ name: "write" }, { name: "bash" }], toolsAdded: [{ ...bash, description: "Redefined bash marker." }], timestamp: 1 },
+    { role: "system", content: SYS + "\n\nBase system marker.", sections: { extra: "Current section marker.", stale: "Stale section marker." }, toolsAdded: TOOLS, timestamp: 0 },
+    { role: "system", content: "Later system marker.", sections: { stale: null }, toolsRemoved: [{ name: "write" }, { name: "bash" }], toolsAdded: [{ ...bash, description: "Redefined bash marker." }], timestamp: 1 },
     user("normalized hi"),
   ];
   let end;
@@ -565,8 +565,25 @@ await scenario("31 current Pi normalized transcript (system messages carry promp
   const s = sent();
   check("final answer", textOf(end) === "Normalized transcript works.", textOf(end));
   check("prompt and current section recovered, stale section dropped", s[0].text.includes("expert coding assistant") && s[0].text.includes("Current section marker.") && !s[0].text.includes("Stale section marker."));
+  check("Pi prompt order: later system content before sections", s[0].text.indexOf("Base system marker.") < s[0].text.indexOf("Later system marker.") && s[0].text.indexOf("Later system marker.") < s[0].text.indexOf("Current section marker."));
   check("removed tool dropped, redefined tool kept", !s[0].text.includes('"name":"write"') && s[0].text.includes('"name":"bash"') && s[0].text.includes("Redefined bash marker."));
   check("user message still delivered", s[0].text.includes("User message: normalized hi"));
+
+  clearSent();
+  await session("s31b"); script(final("Hybrid transcript works."));
+  const hybridMessages = [
+    { role: "system", content: "", toolsRemoved: [{ name: "write" }, { name: "bash" }], toolsAdded: [{ ...bash, description: "Hybrid redefined bash marker." }], timestamp: 1 },
+    user("hybrid hi"),
+  ];
+  let hybridEnd;
+  for await (const ev of H.provider.streamSimple(model, { systemPrompt: SYS, tools: TOOLS, messages: hybridMessages }, { apiKey: "test-access-token" })) {
+    if (ev.type === "done") hybridEnd = ev.message;
+    if (ev.type === "error") hybridEnd = ev.error;
+  }
+  const hybridSent = sent();
+  check("hybrid final answer", textOf(hybridEnd) === "Hybrid transcript works.", textOf(hybridEnd));
+  check("context.tools seed the replay", hybridSent[0].text.includes('"name":"read"') && !hybridSent[0].text.includes('"name":"write"') && hybridSent[0].text.includes("Hybrid redefined bash marker."));
+  check("hybrid user message still delivered", hybridSent[0].text.includes("User message: hybrid hi"));
 });
 
 console.log(`\n==== ${pass} passed, ${fail} failed ====`);
