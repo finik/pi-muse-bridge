@@ -157,7 +157,9 @@ The first coding message of a session is the slowest: it carries Pi's instructio
 
 All optional, set as environment variables. Debug logging can instead live with Pi: put `{"debug": true}` in
 `~/.pi/agent/musebridge/config.json` (the environment variable, when set, wins). The debug log holds metadata
-only — sizes, states and timings — unless payload logging is explicitly enabled for a short diagnostic run.
+— sizes, states and timings — and safe error messages (no reply text, approval titles, session paths or
+server-provided close reasons), unless payload
+logging is explicitly enabled for a short diagnostic run.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -166,7 +168,7 @@ only — sizes, states and timings — unless payload logging is explicitly enab
 | `MUSEBRIDGE_IDLE_CLOSE_MS` | `120000` | How long the connection to Muse stays open after the last turn |
 | `MUSEBRIDGE_DENY_DIRS` | none | Extra folders, colon separated, in which `muse/muse-coding` will not start |
 | `MUSEBRIDGE_DEBUG` | off | `1` writes a debug log to `~/.pi/agent/musebridge/debug.log`; `0` forces it off. Without it, `config.json` decides |
-| `MUSEBRIDGE_DEBUG_PAYLOADS` | off | `1` also logs sent/reply text (truncated) and implies debug logging; or `{"debugPayloads": true}` in `config.json` |
+| `MUSEBRIDGE_DEBUG_PAYLOADS` | off | `1` also logs sent/reply text and full error/close details (truncated) and implies debug logging; or `{"debugPayloads": true}` in `config.json` |
 
 ---
 

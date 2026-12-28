@@ -26,9 +26,10 @@ const BIN_DIR = join(STATE_DIR, "bin");
 const VERSION = "0.2.0";
 
 // Debug logging: the environment wins; otherwise config.json, so it can live with Pi instead of the shell
-// environment. The log holds metadata only (sizes, states, timings) unless payload logging is explicitly on:
-// MUSEBRIDGE_DEBUG_PAYLOADS=1 or {"debugPayloads": true} also logs sent/reply text (truncated, as the log
-// always truncates) and implies debug logging. Off by default; meant for short diagnostic runs.
+// environment. The log holds metadata (sizes, states, timings) and safe error messages unless payload logging is
+// explicitly on: MUSEBRIDGE_DEBUG_PAYLOADS=1 or {"debugPayloads": true} also logs sent/reply text (truncated, as
+// the log always truncates) and implies debug logging. Payload logging only ever adds content on top of the
+// metadata, never replaces it. Off by default; meant for short diagnostic runs.
 const bridgeConfig: any = (() => { try { return JSON.parse(readFileSync(CONFIG_FILE, "utf8")) ?? {}; } catch { return {}; } })();
 const configFlag = (env: string, key: string): boolean =>
   process.env[env] !== undefined ? process.env[env] === "1" : bridgeConfig?.[key] === true;
@@ -65,9 +66,14 @@ const modeOf = (model: any): Mode => (model?.id === "muse-chat" ? "chat" : "codi
 type ErrorKind = "auth" | "muse" | "timeout" | "invalid" | "denied";
 class BridgeError extends Error {
   kind: ErrorKind;
-  constructor(kind: ErrorKind, message: string) {
+  // What the debug log may hold without payload logging. Defaults to the user-facing message; throw sites whose
+  // message embeds content (a reply excerpt, an approval title, a path, a server response) pass a safe variant
+  // instead, so the choice is made where the content is known rather than by filtering the string afterwards.
+  logMessage: string;
+  constructor(kind: ErrorKind, message: string, logMessage = message) {
     super(message);
     this.kind = kind;
+    this.logMessage = logMessage;
   }
 }
 
@@ -260,6 +266,24 @@ function showConnectStatus(text?: string) {
   try { uiCtx?.ui?.setStatus?.("muse-connect", text); } catch {}
 }
 
+// The transport cause behind a fetch failure ("fetch failed" alone says nothing): undici hides it in `cause`.
+// The user-facing error keeps the full cause; the log and footer get the safe form (status / error code only,
+// no host names or server text).
+const causeOf = (e: any): string => {
+  const c = e?.cause;
+  const s = c?.message ?? c?.code ?? (typeof c === "string" ? c : "");
+  return s && s !== e?.message ? ` (${s})` : "";
+};
+const safeCause = (e: any): string => {
+  if (typeof e?.status === "number") return `HTTP ${e.status}`;
+  const code = e?.cause?.code ?? e?.code;
+  return code ? `${e?.name ?? "Error"} (${code})` : (e?.name ?? "Error");
+};
+// A transient /fetch_vms failure (network, 408, 429, 5xx) usually clears inside the same window as a suspended
+// VM. Other 4xx will not fix themselves, so they fail at once instead of being retried for the whole window.
+const retryableFetch = (e: any): boolean =>
+  !(e instanceof MuseHttpError) || e.status === 408 || e.status === 429 || e.status >= 500;
+
 async function connectDevice(accessToken: string, signal?: AbortSignal): Promise<MuseLink> {
   const dev = loadDevice();
   if (!dev) throw new BridgeError("auth", "This computer is not paired with Muse yet. Run /login and choose Muse Bridge.");
@@ -272,7 +296,19 @@ async function connectDevice(accessToken: string, signal?: AbortSignal): Promise
       attempts++;
       let vms: Vm[];
       try { vms = await fetchVms(accessToken, dev.apiUrl, signal); }
-      catch (e: any) { throw e instanceof MuseHttpError && e.status === 401 ? new BridgeError("auth", AUTH_MESSAGE) : new BridgeError("muse", `Could not reach Muse: ${e?.message ?? e}`); }
+      catch (e: any) {
+        if (signal?.aborted) throw new Error("aborted");
+        if (e instanceof MuseHttpError && e.status === 401) throw new BridgeError("auth", AUTH_MESSAGE);
+        lastCause = safeCause(e);
+        if (!retryableFetch(e) || Date.now() + RETRY_POLL_MS > giveUpAt) {
+          log("connect-gave-up", { attempts, elapsedMs: elapsedMs(), lastCause });
+          throw new BridgeError("muse", `Could not reach Muse: ${e?.message ?? e}${causeOf(e)}`, `Could not reach Muse: ${lastCause}`);
+        }
+        log("fetch-vms-retry", { attempt: attempts, elapsedMs: elapsedMs(), error: lastCause });
+        waiting("Muse unreachable, retrying");
+        await sleep(RETRY_POLL_MS, signal);
+        continue;
+      }
       if (!vms.length) throw new BridgeError("auth", AUTH_MESSAGE);
       const vm = vms.find((v) => v.isDefault) ?? vms[0];
       let status: number | undefined;
@@ -283,7 +319,7 @@ async function connectDevice(accessToken: string, signal?: AbortSignal): Promise
           return l;
         } catch (e: any) {
           if (e?.status === 401 || e?.status === 403) throw new BridgeError("auth", AUTH_MESSAGE);
-          if (e?.status !== 502 && e?.status !== 503 && e?.status !== 504) throw new BridgeError("muse", `Could not connect to Muse: ${e?.message ?? e}`);
+          if (e?.status !== 502 && e?.status !== 503 && e?.status !== 504) throw new BridgeError("muse", `Could not connect to Muse: ${e?.message ?? e}`, `Could not connect to Muse: ${safeCause(e)}`);
           status = e.status;
         }
       }
@@ -309,7 +345,8 @@ async function getLink(accessToken: string, signal?: AbortSignal): Promise<MuseL
     link?.close(new Error("replaced"));
     linkConnecting = connectImpl(accessToken, signal).then((l) => {
       link = l; linkToken = accessToken;
-      l.onClose = (why) => log("link-closed", why.message);
+      // A close reason can carry server-provided text, so it is payload like an error message.
+      l.onClose = (why) => log("link-closed", { name: why?.name ?? "Error", messageBytes: encLen(why?.message ?? ""), ...(DEBUG_PAYLOADS ? { message: why?.message } : {}) });
       log("link-open");
       return l;
     }).finally(() => { linkConnecting = undefined; });
@@ -407,13 +444,16 @@ async function exchange(threadId: string, text: string, isNew: boolean, accessTo
       const all = [...replies.values()], allDone = all.every((r) => r.done);
       // Done: Muse finished the task and every message is complete; or, if the final status went missing, Muse is
       // idle with complete messages and nothing has happened for a while.
-      if (all.length && allDone && (finished || (!busy && Date.now() - lastEventAt >= SETTLE_MS))) { const text = current(); log("reply", DEBUG_PAYLOADS ? text : { bytes: encLen(text) }); return text; }
+      if (all.length && allDone && (finished || (!busy && Date.now() - lastEventAt >= SETTLE_MS))) { const text = current(); log("reply", { bytes: encLen(text), ...(DEBUG_PAYLOADS ? { text } : {}) }); return text; }
       if (finished && !all.length && Date.now() - lastEventAt >= SETTLE_MS) { log("reply-empty"); return ""; }
       await Promise.race([sleep(POLL_MS, signal), new Promise<void>((r) => (wake = r))]);
     }
     const hint = approval ? `; Muse is waiting for your approval of ${approval} in the Muse app`
       : mode === "chat" ? "; if Muse is waiting for your approval, answer it in the Muse app" : "";
-    throw new BridgeError("timeout", `No reply from the Muse agent within ${Math.round(waitMs / 1000)}s (set MUSEBRIDGE_WAIT_SECONDS to wait longer${hint})`);
+    const logHint = approval ? "; Muse is waiting for your approval in the Muse app" : hint;
+    throw new BridgeError("timeout",
+      `No reply from the Muse agent within ${Math.round(waitMs / 1000)}s (set MUSEBRIDGE_WAIT_SECONDS to wait longer${hint})`,
+      `No reply from the Muse agent within ${Math.round(waitMs / 1000)}s (set MUSEBRIDGE_WAIT_SECONDS to wait longer${logHint})`);
   } catch (e: any) {
     if (e instanceof MuseHttpError && (e.status === 401 || e.status === 403)) throw new BridgeError("auth", AUTH_MESSAGE);
     throw e;
@@ -664,7 +704,9 @@ function planChat(st: SessionState | undefined, messages: any[]): TurnPlan & { s
 function guardWorkingDirectory() {
   const cwd = realPath(process.cwd());
   const denied = DENY_DIRS.find((d) => (d === HOME_REAL ? cwd === d : cwd === d || cwd.startsWith(d + sep)));
-  if (denied) throw new BridgeError("denied", `Muse Bridge does not run in ${cwd} (protected: ${denied}). Start Pi in a project folder, or adjust MUSEBRIDGE_DENY_DIRS.`);
+  if (denied) throw new BridgeError("denied",
+    `Muse Bridge does not run in ${cwd} (protected: ${denied}). Start Pi in a project folder, or adjust MUSEBRIDGE_DENY_DIRS.`,
+    "Muse Bridge does not run in a protected folder. Start Pi in a project folder, or adjust MUSEBRIDGE_DENY_DIRS.");
 }
 
 // ---------- the Pi stream ----------
@@ -725,12 +767,15 @@ function streamBridge(model: any, context: any, options?: any) {
       let reply = await send(plan.message);
       let parsed = parseReply(reply, tools);
       if (parsed.kind === "invalid") {
-        log("invalid-reply", { errors: parsed.errors, ...(DEBUG_PAYLOADS ? { reply } : { replyBytes: encLen(reply) }) });
+        // Validation errors can quote the received arguments, so they count as payload too.
+        log("invalid-reply", { errorCount: parsed.errors.length, replyBytes: encLen(reply), ...(DEBUG_PAYLOADS ? { errors: parsed.errors, reply } : {}) });
         const repair = `${REMINDER}\nYour last reply was invalid and was NOT executed:\n- ${parsed.errors.join("\n- ")}\nReply again with exactly one corrected JSON object.`;
         reply = await send(repair);
         parsed = parseReply(reply, tools);
         if (parsed.kind === "invalid") {
-          throw new BridgeError("invalid", `The Muse agent twice failed to return a valid protocol reply (${parsed.errors.join("; ")}). Last reply: ${reply.slice(0, 200)}`);
+          throw new BridgeError("invalid",
+            `The Muse agent twice failed to return a valid protocol reply (${parsed.errors.join("; ")}). Last reply: ${reply.slice(0, 200)}`,
+            "The Muse agent twice failed to return a valid protocol reply.");
         }
       }
 
@@ -760,7 +805,11 @@ function streamBridge(model: any, context: any, options?: any) {
       }
       output.stopReason = aborted ? "aborted" : "error";
       output.errorMessage = aborted ? "Request aborted" : error instanceof BridgeError ? error.message : `Muse Bridge: ${error?.message ?? error}`;
-      log("error", { kind: error?.kind ?? "unknown", messageBytes: encLen(output.errorMessage ?? "") });
+      // The log gets the safe variant of a bridge error; an unknown error's text is payload, so without payload
+      // logging only its name and size are recorded.
+      log("error", aborted ? { kind: "aborted", message: output.errorMessage }
+        : error instanceof BridgeError ? { kind: error.kind, message: DEBUG_PAYLOADS ? output.errorMessage : error.logMessage, ...(DEBUG_PAYLOADS && output.errorMessage !== error.logMessage ? { logMessage: error.logMessage } : {}) }
+        : { kind: "unknown", name: error?.name ?? "Error", messageBytes: encLen(output.errorMessage ?? ""), ...(DEBUG_PAYLOADS ? { message: output.errorMessage } : {}) });
       stream.push({ type: "error", reason: output.stopReason, error: output });
       stream.end();
     } finally {
@@ -929,7 +978,8 @@ export default function (pi: any) {
     const key = ctx.sessionManager?.getSessionFile?.() ?? `ephemeral:${process.pid}`;
     currentKey = key;
     uiCtx = ctx;
-    log("session_start", { reason: event?.reason, key });
+    // The session key is a file path; a hash still tells sessions apart in a shared log.
+    log("session_start", { reason: event?.reason, keyKind: key.startsWith("ephemeral:") ? "ephemeral" : "file", keyHash: createHash("sha1").update(key).digest("hex").slice(0, 12), ...(DEBUG_PAYLOADS ? { key } : {}) });
 
     // Forget side chats that will never be resumed: the one a "new" session replaces, and those of file-less
     // (ephemeral) sessions whose Pi process is gone. File-backed sessions are kept, since they can be resumed.

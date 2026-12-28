@@ -160,6 +160,8 @@ await scenario("8 two invalid replies -> error, nothing executed, next turn resy
   check("stop reason error", r.msg.stopReason === "error", r.msg.errorMessage?.slice(0, 160));
   check("no tool call produced", !r.msg.content.some((c) => c.type === "toolCall"));
   check("session marked dirty", Object.values(state().sessions).some((x) => x.dirty));
+  const errorLog = readFileSync(join(stateDir, "debug.log"), "utf8");
+  check("debug log keeps the error message without the reply text", /error \{"kind":"invalid","message":"The Muse agent twice failed to return a valid protocol reply\."\}/.test(errorLog) && !errorLog.includes("still nope") && !errorLog.includes("Last reply:"));
   const before = threadCount(); script(final("recovered"));
   const r2 = await turn([user("x"), r.msg, user("try again")]);
   check("next turn starts a fresh side chat with context", threadCount() === before + 1 && sent().at(-1).text.includes("[PI BACKEND MODE]") && sent().at(-1).text.includes("try again"), textOf(r2.msg));
@@ -270,6 +272,8 @@ await scenario("18 does not run in the home directory or ~/.pi", async () => {
     const r = await turn([user("hi")]); process.chdir(proj);
     check(`denied in ${dir.replace(home, "~")}, nothing sent`, r.msg.stopReason === "error" && /does not run/.test(r.msg.errorMessage) && sent().length === 0, r.msg.errorMessage?.slice(0, 120));
   }
+  const deniedLog = readFileSync(join(stateDir, "debug.log"), "utf8").split("\n").filter((l) => l.includes(' error {"kind":"denied"'));
+  check("debug log error names the denial without paths", deniedLog.length >= 2 && deniedLog.every((l) => l.includes("protected folder") && !l.includes(home)), deniedLog.at(-1));
 });
 
 await scenario("19 connection dropped mid-turn: clear error, next turn reconnects on a fresh chat", async () => {
@@ -277,6 +281,8 @@ await scenario("19 connection dropped mid-turn: clear error, next turn reconnect
   const before = fake.connects;
   const r = await turn([user("flaky network")]);
   check("turn ends with a clear error", r.msg.stopReason === "error" && /dropped/.test(r.msg.errorMessage), r.msg.errorMessage ?? "");
+  const closedLog = readFileSync(join(stateDir, "debug.log"), "utf8").split("\n").filter((l) => l.includes(" link-closed ")).at(-1) ?? "";
+  check("debug log close reason holds no server text", closedLog.includes('"messageBytes"') && !closedLog.includes("server-reason-marker"), closedLog);
   const chats = threadCount(); script(final("survived"));
   const r2 = await turn([user("flaky network"), r.msg, user("again")]);
   check("next turn reconnects and resyncs on a new side chat", textOf(r2.msg) === "survived" && fake.connects === before + 1 && threadCount() === chats + 1, `${before}->${fake.connects}`);
@@ -356,6 +362,8 @@ await scenario("24e chat: waiting for an approval says so; abort keeps the chat,
   await session("c5"); script("__APPROVAL__");
   const r = await chatTurn([user("open example.com")]);
   check("timeout names the pending approval", r.msg.stopReason === "error" && /approval of Open example.com in the Muse app/.test(r.msg.errorMessage), r.msg.errorMessage);
+  const timeoutLog = readFileSync(join(stateDir, "debug.log"), "utf8").split("\n").filter((l) => l.includes(' error {"kind":"timeout"')).at(-1) ?? "";
+  check("debug log timeout omits the approval title", timeoutLog.includes("waiting for your approval in the Muse app") && !timeoutLog.includes("Open example.com"), timeoutLog);
   script("__HANG__"); const ac = new AbortController(); setTimeout(() => ac.abort(), 800);
   const m = [user("open example.com"), r.msg, user("hello?")];
   const r2 = await chatTurn(m, { signal: ac.signal });
@@ -472,12 +480,30 @@ await scenario("23 an unreachable Muse is retried, then reported clearly", async
   const debugLog = readFileSync(join(stateDir, "debug.log"), "utf8");
   check("debug log has per-attempt diagnostics", /vm-unavailable .*SUSPENDED/.test(debugLog) && /connect-gave-up .*VM state SUSPENDED/.test(debugLog));
   check("debug log holds no message text", !/"head"/.test(debugLog) && /reply \{"bytes":\d+\}/.test(debugLog));
+  const sessionLog = debugLog.split("\n").filter((l) => l.includes(" session_start "));
+  check("debug log session keys are hashed, not paths", sessionLog.length > 0 && sessionLog.every((l) => l.includes('"keyHash"') && !l.includes(tmp)), sessionLog.at(-1));
   check("asks Muse to wake the VM once, as the SDK does", wakes.length === 1 && wakes[0].body === '{"vm_id":"v1"}' && wakes[0].auth === "Bearer tok", JSON.stringify(wakes));
   try { await mod.__test.connectDevice("tok"); } catch {}
   check("a refused wake (401) holds the next one off", wakes.length === 1, `${wakes.length} wakes`);
   calls = 0; setTimeout(() => (state = "RUNNING"), 1000);
   err = undefined; try { await mod.__test.connectDevice("tok"); } catch (e) { err = e; }
   check("connects once the VM is running again", calls >= 2 && err && /Could not connect to Muse/.test(err.message), `${calls} lookups, ${err?.message}`);
+  const fetchFailed = () => { const e = new TypeError("fetch failed"); e.cause = Object.assign(new Error("getaddrinfo ENOTFOUND api.example"), { code: "ENOTFOUND" }); return e; };
+  calls = 0; state = "RUNNING";
+  globalThis.fetch = async () => { calls++; if (calls === 1) throw fetchFailed(); return new Response(JSON.stringify(vm()), { status: 200 }); };
+  err = undefined; try { await mod.__test.connectDevice("tok"); } catch (e) { err = e; }
+  check("a transient fetch failure is retried, not fatal", calls === 2 && err && /Could not connect to Muse/.test(err.message), `${calls} lookups, ${err?.message}`);
+  calls = 0;
+  globalThis.fetch = async () => { calls++; throw fetchFailed(); };
+  err = undefined; try { await mod.__test.connectDevice("tok"); } catch (e) { err = e; }
+  check("a persistent fetch failure names its cause to the user", calls >= 2 && err && /Could not reach Muse: fetch failed \(getaddrinfo ENOTFOUND api\.example\)/.test(err.message), `${calls} lookups, ${err?.message}`);
+  check("its log message keeps only the error code", err?.logMessage === "Could not reach Muse: TypeError (ENOTFOUND)", err?.logMessage);
+  const retryLog = readFileSync(join(stateDir, "debug.log"), "utf8").split("\n").filter((l) => l.includes("fetch-vms-retry"));
+  check("fetch retry diagnostics hold no host name", retryLog.length >= 2 && retryLog.every((l) => l.includes("ENOTFOUND") && !l.includes("api.example")), retryLog.at(-1));
+  calls = 0;
+  globalThis.fetch = async () => { calls++; return new Response("no", { status: 403 }); };
+  err = undefined; try { await mod.__test.connectDevice("tok"); } catch (e) { err = e; }
+  check("a non-retryable fetch status fails at once", calls === 1 && err && /HTTP 403/.test(err.message) && err.logMessage === "Could not reach Muse: HTTP 403", `${calls} lookups, ${err?.message}`);
   globalThis.fetch = realFetch;
   // Debug can live in config.json instead of the shell environment; the env var, when set, wins.
   writeFileSync(join(stateDir, "config.json"), JSON.stringify({ debug: true }));
@@ -498,6 +524,8 @@ await scenario("23 an unreachable Muse is retried, then reported clearly", async
   await turn([user("payload-request-marker")], { h: hp, model: chatModel });
   const payloadLog = readFileSync(join(stateDir, "debug.log"), "utf8");
   check("debugPayloads logs sent head and reply text", payloadLog.includes("payload-request-marker") && payloadLog.includes("payload-reply-marker"));
+  const payloadSessionLog = payloadLog.split("\n").filter((l) => l.includes(" session_start ")).at(-1) ?? "";
+  check("debugPayloads adds the session key on top of its hash", payloadSessionLog.includes('"keyHash"') && payloadSessionLog.includes('"keyKind":"file"') && payloadSessionLog.includes("cfg-payload.jsonl"), payloadSessionLog);
   process.env.MUSEBRIDGE_DEBUG = "1";
   writeFileSync(join(stateDir, "config.json"), JSON.stringify({ debug: false }));
 });
