@@ -156,26 +156,31 @@ unlike the per-session token estimate Pi shows for the bridge's models (see [3.7
   battery level, which iPhones only answer over a bonded link. Start `bluetoothd` with `--noplugin=battery`
   (e.g. a systemd drop-in for `bluetooth.service`) and restart Bluetooth.
 - **A turn says Muse isn't reachable:** Muse listed your agent as suspended or refused the connection (HTTP 502 or
-  503). Muse Bridge keeps retrying for up to a minute before giving up; send your message again later.
+  503), and it did not clear within the retry window. Waking a suspended agent can take over a minute, so Muse
+  Bridge keeps retrying for up to two minutes (the footer shows the wait) before giving up; the error names the
+  last cause. Send your message again later.
 - **A chat turn waits and then says Muse needs your approval:** some things Muse does (such as opening a website)
   need your approval, which only the Muse app can give. Approve it there, then send your message again.
 - **A turn says to pair again:** run step 3 again. The computer keeps its device name, so this replaces the old
   pairing rather than adding a second device.
 - **The computer is not in the Muse app's device list:** nothing to fix. A paired computer does not always show
   up there, and the bridge works either way.
-- **Something else:** start Pi with `MUSEBRIDGE_DEBUG=1` and read `~/.pi/agent/musebridge/debug.log`.
+- **Something else:** enable the debug log (see Configuration) and read `~/.pi/agent/musebridge/debug.log`.
 
 ### Configuration
 
-All optional, set as environment variables.
+All optional, set as environment variables. Debug logging can instead live with Pi: put `{"debug": true}` in
+`~/.pi/agent/musebridge/config.json` (the environment variable, when set, wins). The debug log holds metadata
+only — sizes, states and timings — unless payload logging is explicitly enabled for a short diagnostic run.
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `MUSEBRIDGE_WAIT_SECONDS` | `900` chat, `300` coding | How long to wait for Muse's reply before ending the turn with an error |
-| `MUSEBRIDGE_RETRY_SECONDS` | `60` | How long to keep retrying when Muse isn't reachable before ending the turn |
+| `MUSEBRIDGE_RETRY_SECONDS` | `120` | How long to keep retrying when Muse isn't reachable before ending the turn |
 | `MUSEBRIDGE_IDLE_CLOSE_MS` | `120000` | How long the connection to Muse stays open after the last turn |
 | `MUSEBRIDGE_DENY_DIRS` | none | Extra folders, colon separated, in which `muse/muse-coding` will not start |
-| `MUSEBRIDGE_DEBUG` | off | `1` writes a debug log to `~/.pi/agent/musebridge/debug.log` (event types and truncated payloads) |
+| `MUSEBRIDGE_DEBUG` | off | `1` writes a debug log to `~/.pi/agent/musebridge/debug.log`; `0` forces it off. Without it, `config.json` decides |
+| `MUSEBRIDGE_DEBUG_PAYLOADS` | off | `1` also logs sent/reply text (truncated) and implies debug logging; or `{"debugPayloads": true}` in `config.json` |
 
 ---
 
@@ -356,7 +361,7 @@ test/pi-fixture.json   a sample Pi system prompt and tool list
 
 Runtime files in `~/.pi/agent/musebridge/`: `state.json` (session mapping and the cached `/muse-usage` result),
 `identity.json`, `device.json`, `bin/`
-(the compiled helper) and, with `MUSEBRIDGE_DEBUG=1`, `debug.log`.
+(the compiled helper), optional `config.json`, and, with debug logging on, `debug.log`.
 
 ```bash
 npm install     # fetches Pi's libraries, which the tests import
