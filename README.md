@@ -231,9 +231,11 @@ the tool traffic.
   acknowledged is sent again on Pi's retry or with your next message. If the turn was cut off after Muse may
   already have the message, the next message carries an added `[Interrupted in Pi: ...]` note quoting the
   interrupted message, because the gadget protocol has no stop/cancel verb. It tells Muse to answer the two as
-  one combined message, revising or shortening any answer it already gave to the first instead of repeating it,
-  and to abandon an unfinished task rather than completing it. Muse may still finish the interrupted task in its
-  side chat, unseen in Pi.
+  one combined message and not to redo actions it already took. After Escape it also says to revise or shorten
+  any answer already given instead of repeating it, and to abandon an unfinished task. After a timeout or dropped
+  connection it says the opposite about the answer: one Muse already gave may never have reached you, so it must
+  be included in full, and an unfinished task should be finished. Muse may still finish an interrupted task in
+  its side chat, unseen in Pi.
 - Pi offers its tools to every model, but chat mode never calls them.
 - Some things Muse does need your approval in the Muse app. If a turn runs out of time while an approval is
   waiting, the error says what is waiting.

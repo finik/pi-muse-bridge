@@ -82,6 +82,7 @@ interface SessionState {
   resync: boolean; // Pi compacted: the next turn resyncs the same thread
   interrupted?: boolean; // chat only: a turn was cut off after its message may have reached Muse; the next message says so
   interruptedText?: string; // that message's words, quoted in the next message in case they never reached Muse
+  interruptedBy?: "abort" | "failure"; // user abort vs timeout/drop: whether Muse's earlier answer may be unseen
   updated: string;
 }
 interface State { sessions: Record<string, SessionState> }
@@ -241,13 +242,6 @@ function startWake(accessToken: string, vm: Vm, apiUrl: string) {
   });
 }
 
-// The transport cause behind a fetch failure ("fetch failed" alone says nothing): undici hides it in `cause`.
-const causeOf = (e: any): string => {
-  const c = e?.cause;
-  const s = c?.message ?? c?.code ?? (typeof c === "string" ? c : "");
-  return s && s !== e?.message ? ` (${s})` : "";
-};
-
 async function connectDevice(accessToken: string, signal?: AbortSignal): Promise<MuseLink> {
   const dev = loadDevice();
   if (!dev) throw new BridgeError("auth", "This computer is not paired with Muse yet. Run /login and choose Muse Bridge.");
@@ -255,16 +249,7 @@ async function connectDevice(accessToken: string, signal?: AbortSignal): Promise
   for (;;) {
     let vms: Vm[];
     try { vms = await fetchVms(accessToken, dev.apiUrl, signal); }
-    catch (e: any) {
-      if (signal?.aborted) throw new Error("aborted");
-      if (e instanceof MuseHttpError && e.status === 401) throw new BridgeError("auth", AUTH_MESSAGE);
-      // A transient network failure (DNS, TLS, a reset) usually clears: retry inside the same window as a
-      // suspended VM instead of failing the turn on the first attempt.
-      if (Date.now() + 1_000 > giveUpAt) throw new BridgeError("muse", `Could not reach Muse: ${e?.message ?? e}${causeOf(e)}`);
-      log("fetch-vms-retry", `${e?.message ?? e}${causeOf(e)}`);
-      await sleep(1_000, signal);
-      continue;
-    }
+    catch (e: any) { throw e instanceof MuseHttpError && e.status === 401 ? new BridgeError("auth", AUTH_MESSAGE) : new BridgeError("muse", `Could not reach Muse: ${e?.message ?? e}`); }
     if (!vms.length) throw new BridgeError("auth", AUTH_MESSAGE);
     const vm = vms.find((v) => v.isDefault) ?? vms[0];
     if (vm.state !== "SUSPENDED") {
@@ -579,15 +564,20 @@ async function planTurn(t: TurnInput): Promise<TurnPlan> {
 }
 
 // There is no stop/cancel verb in the gadget protocol, so a chat turn cut off after its message may have reached
-// Muse (Escape, timeout, a dropped link) is reconciled in words: the next message carries this prefix, quoting
-// the interrupted message in case it never arrived. The two are answered as one combined message, because the
-// interruption often means the first was sent too early or needs the second as a correction. It is the one
+// Muse is reconciled in words: the next message carries this prefix, quoting the interrupted message in case it
+// never arrived. The two are answered as one combined message, because the interruption often means the first was
+// sent too early or needs the second as a correction. A user abort and a failure differ in what the user saw: after
+// Escape they may already have the answer and want the task abandoned; after a timeout or dropped link an answer
+// Muse already gave may never have reached them, so it must be included again and the task finished. It is the one
 // addition chat mode makes to the user's words, and only after such an interruption.
-const interruptedPrefix = (prev: string): string =>
+const interruptedPrefix = (prev: string, by: "abort" | "failure" = "failure"): string =>
   "[Interrupted in Pi: the previous turn was cut off before its reply reached Pi, and its message may or may not have reached you. " +
   "Treat that message and the message below as a single combined message and answer them together where they relate, separately where they do not. " +
-  "Do not repeat any answer you already gave to the first part verbatim; revise, shorten or drop whatever the second part makes redundant. " +
-  "If the first part was a task you have not finished, abandon it instead of completing it, and do not redo actions you already took. " +
+  (by === "abort"
+    ? "Do not repeat any answer you already gave to the first part verbatim; revise, shorten or drop whatever the second part makes redundant. " +
+      "If the first part was a task you have not finished, abandon it instead of completing it, and do not redo actions you already took. "
+    : "Any answer you already gave to the first part may not have reached the user, so include that answer in full in your combined response unless the message below makes it redundant. " +
+      "If the first part was a task you have not finished, finish it unless the message below says otherwise, and do not redo actions you already took. ") +
   "If the message below says to ignore the previous one, follow that instead.]" +
   (prev ? `\nThe interrupted message was: ${JSON.stringify(fitMiddle(prev, 4_000))}` : "") + "\n\n";
 
@@ -610,12 +600,12 @@ function planChat(st: SessionState | undefined, messages: any[]): TurnPlan & { s
     const inStep = st.sentCount <= messages.length && fingerprint(messages[st.sentCount - 1]) === st.lastFp;
     let text = inStep ? userText(messages.slice(st.sentCount)) : textOf(messages[lastUser].content);
     // Pi retrying a turn that failed after Muse acknowledged its message: no new words, so repeat the last
-    // message under the interrupted prefix rather than refusing the retry.
-    if (!text && st.interrupted) text = textOf(messages[lastUser].content);
+    // message under the interrupted prefix rather than refusing the retry. That construction is the one case
+    // where the interrupted message is already the whole text below, so it is not quoted again.
+    const retryRepeat = !text && !!st.interrupted;
+    if (retryRepeat) text = textOf(messages[lastUser].content);
     if (!text) throw new BridgeError("invalid", "Muse Bridge: there is no new message to send to Muse.");
-    // Quote the interrupted message unless the text below already contains it (Pi retrying it, or it is being
-    // resent together with the new message because its send was never acknowledged).
-    if (st.interrupted) text = interruptedPrefix(st.interruptedText && !text.includes(st.interruptedText) ? st.interruptedText : "") + text;
+    if (st.interrupted) text = interruptedPrefix(retryRepeat ? "" : st.interruptedText ?? "", st.interruptedBy) + text;
     return { threadId: st.threadId, isNew: false, message: fitMiddle(text, MSG_CAP), ...mark };
   }
 
@@ -626,6 +616,12 @@ function planChat(st: SessionState | undefined, messages: any[]): TurnPlan & { s
   while (earlier.length && encLen(earlier.join("\n")) > MSG_CAP / 2) earlier.shift();
   const now = textOf(messages[lastUser].content);
   const message = earlier.length ? `[Our conversation so far, from Pi]\n${earlier.join("\n")}\n\n[My new message]\n${now}` : now;
+  if (st?.interrupted) {
+    // The first message may have arrived even though its ack was lost and sentCount is still 0. Reconcile in the
+    // same thread instead of resending the conversation as if it were new; subscribing first is safe either way,
+    // because a chat that never got created answers 404 and is then created by the send.
+    return { threadId: st.threadId, isNew: false, message: fitMiddle(interruptedPrefix(st.interruptedText ?? "", st.interruptedBy) + message, MSG_CAP), ...mark };
+  }
   // A recorded thread with sentCount 0 never got its first message acknowledged: reuse its id, send as new.
   return { threadId: st?.threadId ?? randomUUID(), isNew: true, message: fitMiddle(message, MSG_CAP), ...mark };
 }
@@ -748,7 +744,7 @@ async function chatTurn(stream: any, output: any, key: string, messages: any[], 
     all.sessions[key] = { sentCount: 0, lastFp: "", toolsFp: "", ...all.sessions[key], threadId: plan.threadId, dirty: false, resync: false, updated: new Date().toISOString() };
   });
   const commitSent = () => updateSession(key, (s) => {
-    s.sentCount = plan.sentCount; s.lastFp = plan.lastFp; s.interrupted = false; s.interruptedText = undefined; s.updated = new Date().toISOString();
+    s.sentCount = plan.sentCount; s.lastFp = plan.lastFp; s.interrupted = false; s.interruptedText = undefined; s.interruptedBy = undefined; s.updated = new Date().toISOString();
   });
   let shown = "";
   const show = (text: string) => {
@@ -768,7 +764,8 @@ async function chatTurn(stream: any, output: any, key: string, messages: any[], 
     // user message is the interrupted one, whether or not Muse acknowledged it.
     if (note.sent && error?.kind !== "auth") {
       const lastUser = [...messages].reverse().find((m) => m.role === "user");
-      try { updateSession(key, (s) => { s.interrupted = true; s.interruptedText = lastUser ? textOf(lastUser.content) : undefined; }); } catch {}
+      const interruptedBy = signal?.aborted || error?.message === "aborted" ? "abort" : "failure";
+      try { updateSession(key, (s) => { s.interrupted = true; s.interruptedText = lastUser ? textOf(lastUser.content) : undefined; s.interruptedBy = interruptedBy; }); } catch {}
     }
     throw error;
   }

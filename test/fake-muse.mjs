@@ -11,6 +11,7 @@
 //   __MULTI__:<a>|||<b>   two separate assistant messages
 //   __NOSTATUS__:<text>   the reply arrives but the final task status never does
 //   __DROPLINK__:<text>   the connection drops just after the send
+//   __ACKLOST__:<text>    the message is delivered and answered, but the send ack is lost
 import { MuseHttpError } from "../muse/link.ts";
 
 export function fakeMuse() {
@@ -51,6 +52,10 @@ export function fakeMuse() {
           return { messageId, sessionId: sid };
         }
         let reply = step;
+        if (step.startsWith("__ACKLOST__:")) {
+          message(step.slice(12), d, { split: true }); at(d + 10, completed);
+          throw new Error("ack lost");
+        }
         if (step.startsWith("__PARTIAL__:")) { message(step.slice(12), d, { split: true, gap: 2500 }); at(d + 2600, completed); }
         else if (step.startsWith("__MULTI__:")) { const [a, b] = step.slice(10).split("|||"); message(a, d); message(b, d + 400); at(d + 500, completed); }
         else if (step.startsWith("__NOSTATUS__:")) { message(step.slice(13), d); at(d + 10, () => emit(sid, "agent.status", { activity_code: "online" })); }
