@@ -227,6 +227,13 @@ the tool traffic.
   another.
 - Muse keeps the conversation in its side chat, so each turn sends only your new message. After `/compact`, only
   the newest message is sent, into the same chat.
+- Interrupting a turn (Escape, a timeout, a dropped connection) does not lose your message. A message Muse never
+  acknowledged is sent again on Pi's retry or with your next message. If the turn was cut off after Muse may
+  already have the message, the next message carries an added `[Interrupted in Pi: ...]` note quoting the
+  interrupted message, because the gadget protocol has no stop/cancel verb. It tells Muse to answer the two as
+  one combined message, revising or shortening any answer it already gave to the first instead of repeating it,
+  and to abandon an unfinished task rather than completing it. Muse may still finish the interrupted task in its
+  side chat, unseen in Pi.
 - Pi offers its tools to every model, but chat mode never calls them.
 - Some things Muse does need your approval in the Muse app. If a turn runs out of time while an approval is
   waiting, the error says what is waiting.

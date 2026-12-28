@@ -347,7 +347,7 @@ await scenario("24d chat: works from the home folder; compaction keeps the chat"
   check("after compaction, only the newest message, same chat", sent().at(-1).thread === t && sent().at(-1).text === "you there?", JSON.stringify(sent().at(-1).text));
 });
 
-await scenario("24e chat: waiting for an approval says so; abort keeps the chat", async () => {
+await scenario("24e chat: waiting for an approval says so; abort keeps the chat, next message says interrupted", async () => {
   await session("c5"); script("__APPROVAL__");
   const r = await chatTurn([user("open example.com")]);
   check("timeout names the pending approval", r.msg.stopReason === "error" && /approval of Open example.com in the Muse app/.test(r.msg.errorMessage), r.msg.errorMessage);
@@ -355,9 +355,48 @@ await scenario("24e chat: waiting for an approval says so; abort keeps the chat"
   const m = [user("open example.com"), r.msg, user("hello?")];
   const r2 = await chatTurn(m, { signal: ac.signal });
   check("aborted", r2.msg.stopReason === "aborted");
+  check("message after a cut-off turn carries the combined-message prefix quoting the interrupted one", sent().at(-1).text.startsWith("[Interrupted in Pi:") && sent().at(-1).text.includes("single combined message") && sent().at(-1).text.includes('The interrupted message was: "open example.com"') && sent().at(-1).text.endsWith("hello?"), JSON.stringify(sent().at(-1).text));
   script("Back."); m.push(r2.msg, user("ok"));
   await chatTurn(m); const s = sent();
-  check("next turn continues the same chat with just the new message", s.at(-1).thread === s[0].thread && s.at(-1).text === "ok", JSON.stringify(s.at(-1).text));
+  check("next turn continues the same chat, prefix quoting the aborted message plus the new one", s.at(-1).thread === s[0].thread && s.at(-1).text.startsWith("[Interrupted in Pi:") && s.at(-1).text.includes('The interrupted message was: "hello?"') && s.at(-1).text.endsWith("\n\nok"), JSON.stringify(s.at(-1).text));
+  script("Plain again."); m.push(user("and now plain"));
+  await chatTurn(m);
+  check("prefix is sent once, not on every following message", sent().at(-1).text === "and now plain", JSON.stringify(sent().at(-1).text));
+});
+
+await scenario("24f chat: abort before the send loses nothing", async () => {
+  await session("c6");
+  const ac = new AbortController(); ac.abort();
+  const r = await chatTurn([user("first words")], { signal: ac.signal });
+  check("aborted, nothing sent", r.msg.stopReason === "aborted" && sent().length === 0, `${r.msg.stopReason}, ${sent().length} sent`);
+  script("Answer.");
+  const r2 = await chatTurn([user("first words"), r.msg, user("second words")]);
+  const s = sent();
+  check("the aborted message is still delivered with the next one", s.length === 1 && s[0].text.includes("first words") && s[0].text.includes("second words") && !s[0].text.includes("[Interrupted in Pi:"), JSON.stringify(s[0]?.text));
+  check("reply delivered", textOf(r2.msg) === "Answer.", textOf(r2.msg));
+});
+
+await scenario("24g chat: a send that fails before the ack is resent on Pi's retry", async () => {
+  await session("c7"); script("Hi.");
+  const m = [user("hello")]; const r = await chatTurn(m); m.push(r.msg, user("are you there?"));
+  script("__AUTH__");
+  const r2 = await chatTurn(m);
+  check("auth error, message not recorded as sent", r2.msg.stopReason === "error" && sent().length === 1, `${r2.msg.stopReason}, ${sent().length} sent`);
+  script("Back.");
+  const r3 = await chatTurn(m); const s = sent();
+  check("retry resends the same words plain, same chat", s.length === 2 && s[1].thread === s[0].thread && s[1].text === "are you there?", JSON.stringify(s[1]?.text));
+  check("reply delivered", textOf(r3.msg) === "Back.", textOf(r3.msg));
+});
+
+await scenario("24h chat: failure after the ack, Pi's retry repeats under the interrupted prefix", async () => {
+  await session("c8"); script("__DROPLINK__:never seen");
+  const m = [user("do the thing")];
+  const r = await chatTurn(m);
+  check("dropped link is an error", r.msg.stopReason === "error" && /dropped/.test(r.msg.errorMessage), r.msg.errorMessage);
+  script("Done now.");
+  const r2 = await chatTurn(m); const s = sent();
+  check("retry with no new words repeats the message with the prefix, without quoting it twice", s.length === 2 && s[1].thread === s[0].thread && s[1].text.startsWith("[Interrupted in Pi:") && !s[1].text.includes("The interrupted message was:") && s[1].text.endsWith("do the thing"), JSON.stringify(s[1]?.text));
+  check("reply delivered", textOf(r2.msg) === "Done now.", textOf(r2.msg));
 });
 
 await scenario("22 /login: Pi's built-in login flow (OAuth-style device tokens)", async () => {
@@ -402,6 +441,15 @@ await scenario("23 an unreachable Muse is retried, then reported clearly", async
   calls = 0; setTimeout(() => (state = "RUNNING"), 1000);
   err = undefined; try { await mod.__test.connectDevice("tok"); } catch (e) { err = e; }
   check("connects once the VM is running again", calls >= 2 && err && /Could not connect to Muse/.test(err.message), `${calls} lookups, ${err?.message}`);
+  const fetchFailed = () => { const e = new TypeError("fetch failed"); e.cause = new Error("getaddrinfo ENOTFOUND api.example"); return e; };
+  calls = 0; state = "RUNNING";
+  globalThis.fetch = async () => { calls++; if (calls === 1) throw fetchFailed(); return new Response(JSON.stringify(vm()), { status: 200 }); };
+  err = undefined; try { await mod.__test.connectDevice("tok"); } catch (e) { err = e; }
+  check("a transient fetch failure is retried, not fatal", calls === 2 && err && /Could not connect to Muse/.test(err.message), `${calls} lookups, ${err?.message}`);
+  calls = 0;
+  globalThis.fetch = async () => { calls++; throw fetchFailed(); };
+  err = undefined; try { await mod.__test.connectDevice("tok"); } catch (e) { err = e; }
+  check("a persistent fetch failure names its cause", calls >= 2 && err && /Could not reach Muse: fetch failed \(getaddrinfo ENOTFOUND api\.example\)/.test(err.message), `${calls} lookups, ${err?.message}`);
   globalThis.fetch = realFetch;
 });
 
