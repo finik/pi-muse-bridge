@@ -113,6 +113,20 @@ await scenario("4 single tool call, then tool result -> final", async () => {
   check("same side chat reused (subscribed before sending)", threadCount() === before && s[0].thread === s[1].thread && !s[1].isNew, s[1].thread);
 });
 
+await scenario("4b tool call with an update text before it", async () => {
+  await session("s4b");
+  script(JSON.stringify({ type: "tool_call", text: "Checking a.txt first.", name: "read", arguments: { path: "a.txt" } }));
+  const msgs = [user("read a.txt")];
+  const r1 = await turn(msgs);
+  check("text block before tool call", r1.msg.content[0]?.type === "text" && r1.msg.content[0].text === "Checking a.txt first." && r1.msg.content[1]?.type === "toolCall", JSON.stringify(r1.msg.content));
+  check("stop reason still toolUse", r1.msg.stopReason === "toolUse", r1.msg.stopReason);
+  check("text events before toolcall events", r1.events.indexOf("text_end") < r1.events.indexOf("toolcall_start"), r1.events.join(","));
+  msgs.push(r1.msg, result("read", "hello file"));
+  script(final("It says hello file."));
+  const r2 = await turn(msgs);
+  check("final after update + tool result", textOf(r2.msg) === "It says hello file.", textOf(r2.msg));
+});
+
 await scenario("5 sequential tool calls and an error result", async () => {
   await session("s5"); script(call("bash", { command: "ls" }), call("read", { path: "missing" }), final("missing file."));
   const msgs = [user("do it")];
