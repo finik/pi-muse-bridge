@@ -345,8 +345,8 @@ repair path; replies still being written; abort, timeout, dropped connections an
 changes. They also cover login and token refresh, an unreachable Muse, the Noise channel against an independent
 responder, the whole Bluetooth pairing exchange against an independent phone implementation, `pairOverBluetooth`
 through a fake helper process speaking the JSON-lines contract, the Linux helper launcher and preflight, and the
-Linux helper's ExchangeMTU parser and notify/write plumbing (with stubbed D-Bus, so no Bluetooth hardware is
-needed).
+Linux helper's ExchangeMTU parser, notify/write plumbing and adapter power restoration (with stubbed D-Bus, so
+no Bluetooth hardware is needed).
 
 ---
 

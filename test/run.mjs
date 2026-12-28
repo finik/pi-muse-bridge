@@ -565,6 +565,7 @@ log("name=" + process.argv[2]);
 emit({ ev: "state", state: "poweredOn" });
 emit({ ev: "advertising" });
 emit({ ev: "subscribed", mtu: 185 });
+emit({ ev: "subscribed", mtu: 256 }); // Linux repeats this when it learns the negotiated MTU
 write({ action: "get_device_info" });
 const ecdh = createECDH("prime256v1"); ecdh.generateKeys();
 const mNonce = randomBytes(16);
@@ -646,6 +647,8 @@ createInterface({ input: process.stdin }).on("line", (line) => {
   }
   check("helper got the BLE name as its only argument", log.includes("name=MuseGadgetCCDDEE"), log.split("\n")[0]);
   check("advertising event produced the pairing instructions", notes.some((n) => n.includes("MuseGadgetCCDDEE")), notes.join(" / "));
+  check("repeated subscribed event produced one connection message",
+    notes.filter((n) => n.includes("The Muse app connected over Bluetooth")).length === 1, notes.join(" / "));
   check("provisioned through the fake helper", provisioned.access === "good" && provisioned.refresh === "refresh-1" && provisioned.noiseHost === "noise.example" && provisioned.vms.length === 1);
   check("afterProvisioned ran before pairing resolved", registered?.access === "good");
   check("phone saw auth_ok", log.includes("status=auth_ok"), log.replace(/\n/g, " | "));
@@ -660,24 +663,44 @@ await scenario("29 Linux helper launcher and preflight", async () => {
     writeFileSync(fakePython, "#!/bin/sh\nexit 0\n");
     chmodSync(fakePython, 0o755);
     process.env.PATH = fakeBin + ":" + oldPath;
-    const cmd = pairing.ensureHelper(join(tmp, "bin"), () => {}, "linux");
+    const cmd = await pairing.ensureHelper(join(tmp, "bin"), () => {}, "linux");
     check("Linux launches the Python BlueZ helper", cmd.command === "python3" && cmd.args.length === 1 && cmd.args[0].endsWith("ble-helper-linux.py"), JSON.stringify(cmd));
 
     writeFileSync(fakePython, "#!/bin/sh\necho '{\"ev\":\"error\",\"message\":\"BlueZ denied access; add yourself to the bluetooth group\"}'\nexit 1\n");
     chmodSync(fakePython, 0o755);
     let err;
-    try { pairing.ensureHelper(join(tmp, "bin"), () => {}, "linux"); } catch (e) { err = e; }
+    try { await pairing.ensureHelper(join(tmp, "bin"), () => {}, "linux"); } catch (e) { err = e; }
     check("preflight error is surfaced verbatim", /bluetooth group/.test(err?.message ?? ""), err?.message);
+
+    writeFileSync(fakePython, "#!/bin/sh\nexec sleep 5\n");
+    chmodSync(fakePython, 0o755);
+    const controller = new AbortController();
+    const started = Date.now();
+    const pending = pairing.ensureHelper(join(tmp, "bin"), () => {}, "linux", controller.signal);
+    setTimeout(() => controller.abort(), 50);
+    err = undefined;
+    try { await pending; } catch (e) { err = e; }
+    check("preflight is async and cancellable", err?.message === "Pairing cancelled." && Date.now() - started < 2000,
+      `${err?.message ?? "no error"} after ${Date.now() - started} ms`);
   } finally {
     process.env.PATH = oldPath;
   }
   let err;
-  try { pairing.ensureHelper(join(tmp, "bin"), () => {}, "win32"); } catch (e) { err = e; }
+  try { await pairing.ensureHelper(join(tmp, "bin"), () => {}, "win32"); } catch (e) { err = e; }
   check("unsupported platforms still fail clearly", /macOS and Linux/.test(err?.message ?? ""), err?.message);
 });
 
 await scenario("30 Linux BLE helper unit checks (no Bluetooth hardware)", async () => {
-  const out = execFileSync("python3", [join(here, "ble-helper-linux-test.py")], { encoding: "utf8" });
+  let out;
+  try {
+    out = execFileSync("python3", [join(here, "ble-helper-linux-test.py")], { encoding: "utf8" });
+  } catch (e) {
+    if (e?.code === "ENOENT") {
+      console.log("   SKIP helper unit checks (python3 not found)");
+      return;
+    }
+    throw e;
+  }
   for (const line of out.trim().split("\n")) console.log(line);
   check("helper unit checks pass", out.includes("all checks passed"));
 });
