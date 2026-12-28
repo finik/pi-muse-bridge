@@ -82,6 +82,7 @@ interface SessionState {
   dirty: boolean; // a failure or abort may have left the thread diverged: the next turn starts a new one
   resync: boolean; // Pi compacted: the next turn resyncs the same thread
   interrupted?: boolean; // chat only: a turn was cut off after its message may have reached Muse; the next message says so
+  interruptedText?: string; // that message's words, quoted in the next message in case they never reached Muse
   updated: string;
 }
 // The last /muse-usage result, cached in state.json next to the sessions (absent in state files from before the
@@ -543,9 +544,17 @@ async function planTurn(t: TurnInput): Promise<TurnPlan> {
 }
 
 // There is no stop/cancel verb in the gadget protocol, so a chat turn cut off after its message may have reached
-// Muse (Escape, timeout, a dropped link) is reconciled in words: the next message carries this prefix. It is the
-// one addition chat mode makes to the user's words, and only after such an interruption.
-const INTERRUPTED_PREFIX = "[Interrupted in Pi: the previous turn was cut off before its reply reached Pi, and its message may or may not have reached you. If you already answered it, repeat that answer first, because Pi never showed it; if you have not finished it, abandon it instead. Then answer the message below, unless it repeats the interrupted message, in which case the repeated answer is enough.]\n\n";
+// Muse (Escape, timeout, a dropped link) is reconciled in words: the next message carries this prefix, quoting
+// the interrupted message in case it never arrived. The two are answered as one combined message, because the
+// interruption often means the first was sent too early or needs the second as a correction. It is the one
+// addition chat mode makes to the user's words, and only after such an interruption.
+const interruptedPrefix = (prev: string): string =>
+  "[Interrupted in Pi: the previous turn was cut off before its reply reached Pi, and its message may or may not have reached you. " +
+  "Treat that message and the message below as a single combined message and answer them together where they relate, separately where they do not. " +
+  "Do not repeat any answer you already gave to the first part verbatim; revise, shorten or drop whatever the second part makes redundant. " +
+  "If the first part was a task you have not finished, abandon it instead of completing it, and do not redo actions you already took. " +
+  "If the message below says to ignore the previous one, follow that instead.]" +
+  (prev ? `\nThe interrupted message was: ${JSON.stringify(fitMiddle(prev, 4_000))}` : "") + "\n\n";
 
 // Chat mode: Muse keeps the conversation in its side chat, so each turn sends only the user's new message(s), as
 // they are. sentCount points just past the last user message Muse has acknowledged; lastFp fingerprints that
@@ -569,7 +578,9 @@ function planChat(st: SessionState | undefined, messages: any[]): TurnPlan & { s
     // message under the interrupted prefix rather than refusing the retry.
     if (!text && st.interrupted) text = textOf(messages[lastUser].content);
     if (!text) throw new BridgeError("invalid", "Muse Bridge: there is no new message to send to Muse.");
-    if (st.interrupted) text = INTERRUPTED_PREFIX + text;
+    // Quote the interrupted message unless the text below already contains it (Pi retrying it, or it is being
+    // resent together with the new message because its send was never acknowledged).
+    if (st.interrupted) text = interruptedPrefix(st.interruptedText && !text.includes(st.interruptedText) ? st.interruptedText : "") + text;
     return { threadId: st.threadId, isNew: false, message: fitMiddle(text, MSG_CAP), ...mark };
   }
 
@@ -654,10 +665,11 @@ function streamBridge(model: any, context: any, options?: any) {
     } catch (error: any) {
       const aborted = !!signal?.aborted || error?.message === "aborted";
       // The agent may already hold our message: the coding thread no longer matches Pi's context, so the next turn
-      // starts fresh. A chat carries on in the same side chat, but its next message carries the interrupted prefix.
-      // A failure before the send was attempted leaves the message unsent, and the retry sends it plain.
-      if (note.sent && error?.kind !== "auth") {
-        try { updateSession(key, (s) => { if (mode === "coding") s.dirty = true; else s.interrupted = true; }); } catch {}
+      // starts fresh. A chat carries on in the same side chat; chatTurn marks it interrupted itself, with the
+      // interrupted message's words. A failure before the send was attempted leaves the message unsent, and the
+      // retry sends it plain.
+      if (note.sent && error?.kind !== "auth" && mode === "coding") {
+        try { updateSession(key, (s) => { s.dirty = true; }); } catch {}
       }
       output.stopReason = aborted ? "aborted" : "error";
       output.errorMessage = aborted ? "Request aborted" : error instanceof BridgeError ? error.message : `Muse Bridge: ${error?.message ?? error}`;
@@ -680,7 +692,7 @@ async function chatTurn(stream: any, output: any, key: string, messages: any[], 
     all.sessions[key] = { sentCount: 0, lastFp: "", toolsFp: "", ...all.sessions[key], threadId: plan.threadId, dirty: false, resync: false, updated: new Date().toISOString() };
   });
   const commitSent = () => updateSession(key, (s) => {
-    s.sentCount = plan.sentCount; s.lastFp = plan.lastFp; s.interrupted = false; s.updated = new Date().toISOString();
+    s.sentCount = plan.sentCount; s.lastFp = plan.lastFp; s.interrupted = false; s.interruptedText = undefined; s.updated = new Date().toISOString();
   });
   let shown = "";
   const show = (text: string) => {
@@ -692,7 +704,18 @@ async function chatTurn(stream: any, output: any, key: string, messages: any[], 
     output.content[0].text = text;
     stream.push({ type: "text_delta", contentIndex: 0, delta, partial: output });
   };
-  const reply = (await exchange(plan.threadId, plan.message, plan.isNew, accessToken, signal, note, "chat", show, commitSent)) || "(Muse sent no reply)";
+  let reply: string;
+  try {
+    reply = (await exchange(plan.threadId, plan.message, plan.isNew, accessToken, signal, note, "chat", show, commitSent)) || "(Muse sent no reply)";
+  } catch (error: any) {
+    // Cut off after the send was attempted: the next message reconciles in words, quoting this one. The last
+    // user message is the interrupted one, whether or not Muse acknowledged it.
+    if (note.sent && error?.kind !== "auth") {
+      const lastUser = [...messages].reverse().find((m) => m.role === "user");
+      try { updateSession(key, (s) => { s.interrupted = true; s.interruptedText = lastUser ? textOf(lastUser.content) : undefined; }); } catch {}
+    }
+    throw error;
+  }
   show(reply);
   output.content[0].text = reply;
   stream.push({ type: "text_end", contentIndex: 0, content: reply, partial: output });

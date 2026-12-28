@@ -350,10 +350,10 @@ await scenario("24e chat: waiting for an approval says so; abort keeps the chat,
   const m = [user("open example.com"), r.msg, user("hello?")];
   const r2 = await chatTurn(m, { signal: ac.signal });
   check("aborted", r2.msg.stopReason === "aborted");
-  check("message after a cut-off turn carries the interrupted prefix", sent().at(-1).text.startsWith("[Interrupted in Pi:") && sent().at(-1).text.includes("repeat that answer first") && sent().at(-1).text.endsWith("hello?"), JSON.stringify(sent().at(-1).text));
+  check("message after a cut-off turn carries the combined-message prefix quoting the interrupted one", sent().at(-1).text.startsWith("[Interrupted in Pi:") && sent().at(-1).text.includes("single combined message") && sent().at(-1).text.includes('The interrupted message was: "open example.com"') && sent().at(-1).text.endsWith("hello?"), JSON.stringify(sent().at(-1).text));
   script("Back."); m.push(r2.msg, user("ok"));
   await chatTurn(m); const s = sent();
-  check("next turn continues the same chat, prefix plus just the new message", s.at(-1).thread === s[0].thread && s.at(-1).text.startsWith("[Interrupted in Pi:") && s.at(-1).text.endsWith("\n\nok"), JSON.stringify(s.at(-1).text));
+  check("next turn continues the same chat, prefix quoting the aborted message plus the new one", s.at(-1).thread === s[0].thread && s.at(-1).text.startsWith("[Interrupted in Pi:") && s.at(-1).text.includes('The interrupted message was: "hello?"') && s.at(-1).text.endsWith("\n\nok"), JSON.stringify(s.at(-1).text));
   script("Plain again."); m.push(user("and now plain"));
   await chatTurn(m);
   check("prefix is sent once, not on every following message", sent().at(-1).text === "and now plain", JSON.stringify(sent().at(-1).text));
@@ -390,7 +390,7 @@ await scenario("24h chat: failure after the ack, Pi's retry repeats under the in
   check("dropped link is an error", r.msg.stopReason === "error" && /dropped/.test(r.msg.errorMessage), r.msg.errorMessage);
   script("Done now.");
   const r2 = await chatTurn(m); const s = sent();
-  check("retry with no new words repeats the message with the prefix", s.length === 2 && s[1].thread === s[0].thread && s[1].text.startsWith("[Interrupted in Pi:") && s[1].text.endsWith("do the thing"), JSON.stringify(s[1]?.text));
+  check("retry with no new words repeats the message with the prefix, without quoting it twice", s.length === 2 && s[1].thread === s[0].thread && s[1].text.startsWith("[Interrupted in Pi:") && !s[1].text.includes("The interrupted message was:") && s[1].text.endsWith("do the thing"), JSON.stringify(s[1]?.text));
   check("reply delivered", textOf(r2.msg) === "Done now.", textOf(r2.msg));
 });
 
