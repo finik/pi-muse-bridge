@@ -464,10 +464,12 @@ async function exchange(threadId: string, text: string, isNew: boolean, accessTo
 
 // ---------- parsing the agent's reply ----------
 
-// The first complete JSON object in `text`, ignoring code fences and surrounding prose.
-function extractJson(text: string): any | undefined {
+// The first complete JSON object in `text`, ignoring code fences and surrounding prose. On failure the error
+// says which way it failed (no object, truncated, or a syntax error with its position), so the repair
+// message can point at the actual problem instead of a generic "invalid".
+function extractJson(text: string): { obj: any } | { error: string } {
   const start = text.indexOf("{");
-  if (start < 0) return undefined;
+  if (start < 0) return { error: "The reply contained no JSON object." };
   let depth = 0, inString = false, escaped = false;
   for (let i = start; i < text.length; i++) {
     const c = text[i];
@@ -478,10 +480,13 @@ function extractJson(text: string): any | undefined {
     } else if (c === '"') inString = true;
     else if (c === "{") depth++;
     else if (c === "}" && --depth === 0) {
-      try { return JSON.parse(text.slice(start, i + 1)); } catch { return undefined; }
+      try { return { obj: JSON.parse(text.slice(start, i + 1)) }; }
+      catch (e: any) { return { error: `The JSON object in the reply has a syntax error: ${e?.message ?? e} (position counted from the object's opening brace).` }; }
     }
   }
-  return undefined;
+  return { error: inString
+    ? "The JSON object in the reply has an unterminated string; the reply looks truncated."
+    : `The JSON object in the reply has unbalanced braces (${depth} unclosed); the reply looks truncated.` };
 }
 
 type Parsed =
@@ -493,8 +498,9 @@ const invalid = (...errors: string[]): Parsed => ({ kind: "invalid", errors });
 
 // Turn the agent's reply into a final answer or a validated tool call. Nothing unvalidated is ever returned as a tool call.
 function parseReply(text: string, tools: any[]): Parsed {
-  const obj = extractJson(text);
-  if (!obj || typeof obj !== "object") return invalid("The reply did not contain a complete JSON object.");
+  const extracted = extractJson(text);
+  if ("error" in extracted) return invalid(extracted.error);
+  const obj = extracted.obj;
   if (obj.type === "final") {
     return typeof obj.text === "string" ? { kind: "final", text: obj.text } : invalid('"final" needs a string field "text".');
   }
@@ -727,7 +733,8 @@ async function plainTurn(stream: any, output: any, messages: any[], systemPrompt
   const message = fitMiddle(head + (systemPrompt ? systemPrompt + "\n\n" : "") + body, MSG_CAP);
   const reply = await exchange(threadId, message, !known, accessToken, signal, note);
   if (!known) mutateState((all) => { all.summaryThread = threadId; });
-  const obj = extractJson(reply); // the chat may still answer in the protocol's shape
+  const extracted = extractJson(reply); // the chat may still answer in the protocol's shape
+  const obj = "obj" in extracted ? extracted.obj : undefined;
   const text = obj?.type === "final" && typeof obj.text === "string" && reply.trim().startsWith("{") ? obj.text : reply;
   output.usage.input = Math.ceil(encLen(message) / 4);
   output.usage.output = Math.ceil(reply.length / 4);

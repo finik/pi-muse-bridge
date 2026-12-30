@@ -162,6 +162,23 @@ await scenario("6b schema violation -> repair names the error", async () => {
   check("unknown tool rejected, repair lists tools", /Unknown tool/.test(s2.at(-1).text) && r2.msg.stopReason === "stop", s2.at(-1).text.slice(0, 200).replace(/\n/g, " | "));
 });
 
+await scenario("6c malformed JSON variants -> repair names the actual problem", async () => {
+  await session("s6c");
+  const cases = [
+    ['{"type":"tool_call","name":"read","arguments":{"path":"a.txt",}}', /syntax error.*position \d+/i, "trailing comma"],
+    ['{"type":"tool_call","text":"checking', /unterminated string/i, "truncated string"],
+    ['{"type":"tool_call","name":"read","arguments":{"path":"a.txt"}', /unbalanced braces \(1 unclosed\)/i, "missing closing brace"],
+    ["I will read it now", /no JSON object/i, "plain prose"],
+  ];
+  for (const [bad, want, label] of cases) {
+    script(bad, call("read", { path: "ok.txt" }));
+    const r = await turn([user("go " + label)]);
+    const repair = sent().at(-1).text;
+    check(`repair diagnoses ${label}`, want.test(repair), repair.slice(0, 260).replace(/\n/g, " | "));
+    check(`repaired call executed (${label})`, r.msg.stopReason === "toolUse" && r.msg.content[0].arguments.path === "ok.txt");
+  }
+});
+
 await scenario("7 JSON inside code fences", async () => {
   await session("s7"); script("```json\n" + call("bash", { command: "pwd" }) + "\n```");
   const r = await turn([user("pwd")]);
