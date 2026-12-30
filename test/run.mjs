@@ -82,6 +82,7 @@ await scenario("1 plain text reply", async () => {
   const s = sent();
   check("one message sent to a new side chat, priming + user", s.length === 1 && s[0].isNew && s[0].text.includes("[PI BACKEND MODE]") && s[0].text.includes("User message: hi"), `${s.length} msg, ${s[0]?.bytes} bytes`);
   check("system prompt, tool schemas and no-own-tools rule included", s[0].text.includes("expert coding assistant") && s[0].text.includes('"name":"bash"') && s[0].text.includes("Do not start browser tasks"));
+  check("protocol shows canonical shape, text before arguments, null allowed", s[0].text.includes('{"type":"tool_call","text":"<update or null>","name":') && s[0].text.includes('never inside "arguments"'), s[0].text.slice(s[0].text.indexOf("- The object is either"), s[0].text.indexOf("- The object is either") + 200));
   check("usage is an estimate, cost zero", r.msg.usage.input > 0 && r.msg.usage.cost.total === 0, `input≈${r.msg.usage.input} output≈${r.msg.usage.output}`);
   check("state file written with thread", Object.values(state().sessions).some((x) => x.threadId), JSON.stringify(Object.values(state().sessions)[0]));
 });
@@ -133,6 +134,13 @@ await scenario("4b tool call with an update text before it", async () => {
   check("final after update + tool result", textOf(r2.msg) === "It says hello file.", textOf(r2.msg));
 });
 
+await scenario("4c tool call with text null", async () => {
+  await session("s4c");
+  script(JSON.stringify({ type: "tool_call", text: null, name: "read", arguments: { path: "a.txt" } }));
+  const r = await turn([user("read a.txt")]);
+  check("accepted without repair, no text block", sent().length === 1 && r.msg.stopReason === "toolUse" && !r.msg.content.some((c) => c.type === "text") && r.msg.content[0]?.name === "read", JSON.stringify(r.msg.content));
+});
+
 await scenario("5 sequential tool calls and an error result", async () => {
   await session("s5"); script(call("bash", { command: "ls" }), call("read", { path: "missing" }), final("missing file."));
   const msgs = [user("do it")];
@@ -149,6 +157,7 @@ await scenario("6 malformed JSON -> repair succeeds", async () => {
   await session("s6"); script("I will read the file now!", call("read", { path: "a.txt" }));
   const r = await turn([user("go")]); const s = sent();
   check("repair message sent once", s.length === 2 && s[1].text.includes("NOT executed"), s[1]?.text.slice(0, 200));
+  check("repair repeats the canonical shape", s[1].text.includes('{"type":"tool_call","text":"<update or null>","name":"<tool>"'), s[1]?.text.slice(0, 260).replace(/\n/g, " | "));
   check("repaired call executed", r.msg.stopReason === "toolUse" && r.msg.content[0].name === "read");
 });
 

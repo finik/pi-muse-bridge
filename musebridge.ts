@@ -503,10 +503,10 @@ function parseReply(text: string, tools: any[]): Parsed {
     return invalid(`Unknown tool ${JSON.stringify(obj.name)}. Available tools: ${tools.map((t) => t.name).join(", ")}.`);
   }
   if (!obj.arguments || typeof obj.arguments !== "object" || Array.isArray(obj.arguments)) return invalid('"arguments" must be a JSON object.');
-  if (obj.text !== undefined && typeof obj.text !== "string") return invalid('"text" must be a string when present.');
+  if (obj.text !== undefined && obj.text !== null && typeof obj.text !== "string") return invalid('"text" must be a string or null when present.');
   try {
     const args = validateToolCall(tools, { type: "toolCall", id: "bridge-check", name: obj.name, arguments: obj.arguments });
-    return { kind: "tool", name: obj.name, args: args ?? obj.arguments, text: obj.text?.trim() ? obj.text : undefined };
+    return { kind: "tool", name: obj.name, args: args ?? obj.arguments, text: typeof obj.text === "string" && obj.text.trim() ? obj.text : undefined };
   } catch (e: any) {
     return invalid(String(e?.message ?? e).slice(0, 600));
   }
@@ -530,13 +530,16 @@ Rules:
 - Reply with exactly ONE JSON object and nothing else. No prose, no
   markdown, no code fences.
 - The object is either:
-  {"type":"tool_call","name":"<one of the tools below>","arguments":{...}}
+  {"type":"tool_call","text":"<update or null>","name":"<one of the tools below>","arguments":{...}}
   or:
   {"type":"final","text":"<answer for the user>"}
-- A tool_call may carry an optional "text" field, shown to the user before
-  the tool runs. Use it for updates in the style of a coding agent: what
+- A tool_call always carries "text", in exactly that position: a top-level
+  field before "name" and "arguments", never inside "arguments" (which
+  holds only fields from the tool's schema). Its value is an update shown
+  to the user before the tool runs, in the style of a coding agent: what
   you already know, a rough plan, what you have checked and what remains.
-  Do not narrate every single tool call; omit "text" when it adds nothing.
+  Do not narrate every single tool call; use null when an update would
+  add nothing.
 - One tool call per reply. After Pi runs it, you will receive the result
   and may then request the next step.
 - Arguments must validate against the tool's JSON schema. Required fields
@@ -585,7 +588,16 @@ function serializeContext(messages: any[], budget: number): string {
     if (m.role === "user") return `[USER] ${clip(textOf(m.content))}`;
     if (m.role === "toolResult") return `[TOOL_RESULT ${m.toolName} ${m.isError ? "error" : "ok"}] ${clip(textOf(m.content))}`;
     if (m.role === "assistant") {
-      const parts = (m.content ?? []).map((p: any) => (p.type === "text" ? p.text : p.type === "toolCall" ? JSON.stringify({ type: "tool_call", name: p.name, arguments: p.arguments }) : ""));
+      // A text block before a tool call was that call's "text" update; keep it in the canonical shape.
+      const parts: string[] = []; let pendingText: string | undefined;
+      for (const p of m.content ?? []) {
+        if (p.type === "text") pendingText = pendingText ? pendingText + "\n" + p.text : p.text;
+        else if (p.type === "toolCall") {
+          parts.push(JSON.stringify({ type: "tool_call", text: pendingText?.trim() ? pendingText : null, name: p.name, arguments: p.arguments }));
+          pendingText = undefined;
+        }
+      }
+      if (pendingText) parts.push(pendingText);
       return `[ASSISTANT] ${clip(parts.filter(Boolean).join("\n"))}`;
     }
     return "";
@@ -781,7 +793,7 @@ function streamBridge(model: any, context: any, options?: any) {
       if (parsed.kind === "invalid") {
         // Validation errors can quote the received arguments, so they count as payload too.
         log("invalid-reply", { errorCount: parsed.errors.length, replyBytes: encLen(reply), ...(DEBUG_PAYLOADS ? { errors: parsed.errors, reply } : {}) });
-        const repair = `${REMINDER}\nYour last reply was invalid and was NOT executed:\n- ${parsed.errors.join("\n- ")}\nReply again with exactly one corrected JSON object.`;
+        const repair = `${REMINDER}\nYour last reply was invalid and was NOT executed:\n- ${parsed.errors.join("\n- ")}\nReply again with exactly one corrected JSON object: {"type":"tool_call","text":"<update or null>","name":"<tool>","arguments":{...}} or {"type":"final","text":"<answer>"}.`;
         reply = await send(repair);
         parsed = parseReply(reply, tools);
         if (parsed.kind === "invalid") {
