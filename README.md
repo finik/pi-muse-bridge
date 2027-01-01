@@ -155,20 +155,22 @@ The first coding message of a session is the slowest: it carries Pi's instructio
 
 ### Configuration
 
-All optional, set as environment variables. Debug logging can instead live with Pi: put `{"debug": true}` in
-`~/.pi/agent/musebridge/config.json` (the environment variable, when set, wins). The debug log holds metadata
-— sizes, states and timings — and safe error messages (no reply text, approval titles, session paths or
-server-provided close reasons), unless payload
-logging is explicitly enabled for a short diagnostic run.
+All optional. Set each either as an environment variable or in `~/.pi/agent/musebridge/config.json`; the
+environment wins. Booleans are `true`/`false` in `config.json` and accept `1`/`0` and `true`/`false` in the
+environment; numbers are JSON numbers in `config.json`; a list is a JSON array there and colon-separated text
+in the environment. It is read at load, so changing it needs `/reload`. The debug log holds metadata and
+safe error messages unless payload logging is on.
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `MUSEBRIDGE_WAIT_SECONDS` | `900` chat, `300` coding | How long to wait for Muse's reply before ending the turn with an error |
-| `MUSEBRIDGE_RETRY_SECONDS` | `120` | How long to keep retrying when Muse isn't reachable before ending the turn |
-| `MUSEBRIDGE_IDLE_CLOSE_MS` | `120000` | How long the connection to Muse stays open after the last turn |
-| `MUSEBRIDGE_DENY_DIRS` | none | Extra folders, colon separated, in which `muse/muse-coding` will not start |
-| `MUSEBRIDGE_DEBUG` | off | `1` writes a debug log to `~/.pi/agent/musebridge/debug.log`; `0` forces it off. Without it, `config.json` decides |
-| `MUSEBRIDGE_DEBUG_PAYLOADS` | off | `1` also logs sent/reply text and full error/close details (truncated) and implies debug logging; or `{"debugPayloads": true}` in `config.json` |
+| Environment variable | `config.json` key | Default | Meaning |
+|---|---|---|---|
+| `MUSEBRIDGE_WAIT_SECONDS` | `waitSeconds` | `900` chat, `300` coding | How long to wait for Muse's reply before ending the turn with an error |
+| `MUSEBRIDGE_RETRY_SECONDS` | `retrySeconds` | `120` | How long to keep retrying when Muse isn't reachable before ending the turn |
+| `MUSEBRIDGE_IDLE_CLOSE_MS` | `idleCloseMs` | `120000` | How long the connection to Muse stays open after the last turn |
+| `MUSEBRIDGE_POLL_MS` | `pollMs` | `1000` | How often a waiting turn rechecks for Muse's reply (events also wake it) |
+| `MUSEBRIDGE_SETTLE_MS` | `settleMs` | `6000` | How long Muse must stay idle with a complete reply before the turn ends without a final status |
+| `MUSEBRIDGE_DENY_DIRS` | `denyDirs` | `[]` | Extra folders in which `muse/muse-coding` will not start |
+| `MUSEBRIDGE_DEBUG` | `debug` | `false` | Writes a debug log to `~/.pi/agent/musebridge/debug.log` |
+| `MUSEBRIDGE_DEBUG_PAYLOADS` | `debugPayloads` | `false` | Also logs sent/reply text and full error/close details (truncated) and implies debug logging |
 
 ---
 

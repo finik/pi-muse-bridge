@@ -559,6 +559,52 @@ await scenario("23 an unreachable Muse is retried, then reported clearly", async
   writeFileSync(join(stateDir, "config.json"), JSON.stringify({ debug: false }));
 });
 
+await scenario("23b every setting resolves through the one registry: env, then config.json, then default", async () => {
+  const savedEnv = Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith("MUSEBRIDGE_")));
+  const loadConfig = async (tag, env, config) => {
+    for (const k of Object.keys(process.env)) if (k.startsWith("MUSEBRIDGE_")) delete process.env[k];
+    Object.assign(process.env, env);
+    writeFileSync(join(stateDir, "config.json"), typeof config === "string" ? config : JSON.stringify(config));
+    return (await import(`../musebridge.ts?${tag}`)).__test.config;
+  };
+  const loadConfigError = async (tag, env, config) => {
+    try { await loadConfig(tag, env, config); return ""; } catch (e) { return e.message; }
+  };
+  try {
+    let c = await loadConfig("cfg-defaults", {}, {});
+    check("defaults when neither source sets anything", c.values.debug === false && c.values.waitSeconds === 0 && c.values.retrySeconds === 120 && c.values.idleCloseMs === 120_000 && c.values.pollMs === 1_000 && c.values.settleMs === 6_000 && c.values.denyDirs.length === 0, JSON.stringify(c.values));
+    c = await loadConfig("cfg-file", {}, { debug: true, debugPayloads: true, waitSeconds: 42, retrySeconds: 7, idleCloseMs: 999, pollMs: 111, settleMs: 222, denyDirs: ["~/x", "/tmp/y"] });
+    check("config.json sets every kind", c.values.debug === true && c.values.debugPayloads === true && c.values.waitSeconds === 42 && c.values.retrySeconds === 7 && c.values.idleCloseMs === 999 && c.values.pollMs === 111 && c.values.settleMs === 222 && c.values.denyDirs.join(":") === "~/x:/tmp/y", JSON.stringify(c.values));
+    c = await loadConfig("cfg-env", { MUSEBRIDGE_DEBUG: "false", MUSEBRIDGE_DEBUG_PAYLOADS: "true", MUSEBRIDGE_WAIT_SECONDS: "0", MUSEBRIDGE_RETRY_SECONDS: "9", MUSEBRIDGE_DENY_DIRS: "/a:/b" }, { debug: true, debugPayloads: false, waitSeconds: 42, retrySeconds: 7, denyDirs: ["/c"] });
+    check("environment wins over config.json; booleans accept true/false and 1/0 there", c.values.debug === false && c.values.debugPayloads === true && c.values.waitSeconds === 0 && c.values.retrySeconds === 9 && c.values.denyDirs.join(":") === "/a:/b", JSON.stringify(c.values));
+    let err = await loadConfigError("cfg-bad-env", { MUSEBRIDGE_DEBUG: "yes", MUSEBRIDGE_RETRY_SECONDS: "0x10" }, { debug: true, retrySeconds: 7 });
+    check("invalid environment values fail fast, all listed", err.startsWith("Muse Bridge configuration error:") && err.includes("MUSEBRIDGE_DEBUG is not a valid boolean") && err.includes("MUSEBRIDGE_RETRY_SECONDS is not a valid number between 0 and inf"), err);
+    err = await loadConfigError("cfg-bad-file", {}, { debug: 1, debugPayloads: "true", retrySeconds: "7", denyDirs: "/x", idlecloseMs: 5 });
+    check("invalid config values and unknown keys fail fast; config booleans are true/false only", ["debug in config.json", "debugPayloads in config.json", "retrySeconds in config.json", "denyDirs in config.json", 'unknown config.json key "idlecloseMs"'].every((s) => err.includes(s)), err);
+    err = await loadConfigError("cfg-overridden-bad", { MUSEBRIDGE_DEBUG: "1" }, { debug: 1 });
+    check("an invalid config value fails even when the environment overrides it", err.includes("debug in config.json is not a valid boolean"), err);
+    err = await loadConfigError("cfg-malformed", {}, "{nope");
+    check("a malformed config.json fails fast", err.includes("config.json could not be read as JSON"), err);
+    err = await loadConfigError("cfg-not-object", {}, "[]");
+    check("a config.json that is not an object fails fast", err.includes("config.json is not a JSON object"), err);
+    c = await loadConfig("cfg-zero", {}, { retrySeconds: 0, settleMs: 0 });
+    check("number bounds are inclusive", c.values.retrySeconds === 0 && c.values.settleMs === 0, JSON.stringify(c.values));
+    err = await loadConfigError("cfg-range", { MUSEBRIDGE_IDLE_CLOSE_MS: "999999999999", MUSEBRIDGE_POLL_MS: "0" }, {});
+    check("numbers outside their bounds fail fast with the range named", err.includes("MUSEBRIDGE_IDLE_CLOSE_MS is not a valid number between 0 and 2147483647") && err.includes("MUSEBRIDGE_POLL_MS is not a valid number between 1 and 2147483647"), err);
+    // The convention enforces itself: no MUSEBRIDGE_* literal outside the registry, and every option documented.
+    const derived = new Set(Object.keys(c.options).map((k) => c.envName(k)));
+    const source = readFileSync(join(here, "..", "musebridge.ts"), "utf8");
+    const literals = new Set(source.match(/MUSEBRIDGE_[A-Z][A-Z_]*/g) ?? []);
+    check("every MUSEBRIDGE_* name in the source is a registered option", [...literals].every((n) => derived.has(n)), [...literals].filter((n) => !derived.has(n)).join(", "));
+    const readme = readFileSync(join(here, "..", "README.md"), "utf8");
+    check("every option is documented in README by env name and config key", Object.keys(c.options).every((k) => readme.includes("`" + c.envName(k) + "`") && readme.includes("`" + k + "`")), Object.keys(c.options).filter((k) => !readme.includes("`" + c.envName(k) + "`") || !readme.includes("`" + k + "`")).join(", "));
+  } finally {
+    for (const k of Object.keys(process.env)) if (k.startsWith("MUSEBRIDGE_")) delete process.env[k];
+    Object.assign(process.env, savedEnv);
+    writeFileSync(join(stateDir, "config.json"), JSON.stringify({ debug: false }));
+  }
+});
+
 await scenario("25 /new and dead ephemeral sessions are forgotten", async () => {
   await session("s25"); script(final("a")); await turn([user("old")]);
   await session("s25", "new");
