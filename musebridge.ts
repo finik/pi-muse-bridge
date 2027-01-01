@@ -25,22 +25,87 @@ const CONFIG_FILE = join(STATE_DIR, "config.json"); // optional bridge settings,
 const BIN_DIR = join(STATE_DIR, "bin");
 const VERSION = "0.2.0";
 
-// Debug logging: the environment wins; otherwise config.json, so it can live with Pi instead of the shell
-// environment. The log holds metadata (sizes, states, timings) and safe error messages unless payload logging is
-// explicitly on: MUSEBRIDGE_DEBUG_PAYLOADS=1 or {"debugPayloads": true} also logs sent/reply text (truncated, as
-// the log always truncates) and implies debug logging. Payload logging only ever adds content on top of the
-// metadata, never replaces it. Off by default; meant for short diagnostic runs.
-const bridgeConfig: any = (() => { try { return JSON.parse(readFileSync(CONFIG_FILE, "utf8")) ?? {}; } catch { return {}; } })();
-const configFlag = (env: string, key: string): boolean =>
-  process.env[env] !== undefined ? process.env[env] === "1" : bridgeConfig?.[key] === true;
-const DEBUG_PAYLOADS = configFlag("MUSEBRIDGE_DEBUG_PAYLOADS", "debugPayloads");
-const DEBUG = configFlag("MUSEBRIDGE_DEBUG", "debug") || DEBUG_PAYLOADS;
-const WAIT_ENV = Number(process.env.MUSEBRIDGE_WAIT_SECONDS) || 0;
-const WAIT_MS = { coding: (WAIT_ENV || 300) * 1000, chat: (WAIT_ENV || 900) * 1000 }; // Muse's own tasks can take a while
-const POLL_MS = Number(process.env.MUSEBRIDGE_POLL_MS) || 1_000; // how often a waiting turn rechecks (events also wake it)
-const SETTLE_MS = Number(process.env.MUSEBRIDGE_SETTLE_MS) || 6_000;
-const IDLE_CLOSE_MS = Number(process.env.MUSEBRIDGE_IDLE_CLOSE_MS) || 120_000;
-const RETRY_MS = (Number(process.env.MUSEBRIDGE_RETRY_SECONDS) || 120) * 1000; // how long to keep retrying an unavailable Muse
+// Every bridge setting is declared once here. The key is its config.json name; its environment variable is
+// MUSEBRIDGE_ plus the key in SCREAMING_SNAKE (idleCloseMs -> MUSEBRIDGE_IDLE_CLOSE_MS). To add a setting, add
+// one entry, use CONFIG.<key>, and document it in README's Configuration table (a test checks both). Secrets
+// are not settings: MUSE_SDK_TOKEN stays out of config.json. Precedence: environment, then config.json, then
+// the default. Fail fast: a value that is set but invalid in either source (even one the other source
+// overrides), an unknown config.json key, or a malformed config.json stops the extension from loading, with
+// every problem listed. Booleans are true/false in config.json and accept 1/0 and true/false in the environment;
+// numbers are JSON numbers in config.json and decimal text in the environment; a list is a JSON array of
+// strings in config.json and colon-separated text in the environment. Config is read once at load, so changing
+// it needs /reload in running Pi processes.
+type Option =
+  | { kind: "boolean"; default: boolean }
+  | { kind: "number"; default: number; min?: number; max?: number } // inclusive bounds, when the setting has them
+  | { kind: "list"; default: string[] };
+const OPTIONS = {
+  debug: { kind: "boolean", default: false },
+  debugPayloads: { kind: "boolean", default: false },
+  waitSeconds: { kind: "number", default: 0, min: 0 }, // 0: the per-mode defaults in WAIT_MS
+  retrySeconds: { kind: "number", default: 120, min: 0 }, // 0: a single connect attempt, no retry window
+  idleCloseMs: { kind: "number", default: 120_000, min: 0, max: 2_147_483_647 }, // max: setTimeout's largest delay
+  pollMs: { kind: "number", default: 1_000, min: 1, max: 2_147_483_647 },
+  settleMs: { kind: "number", default: 6_000, min: 0 },
+  denyDirs: { kind: "list", default: [] },
+} as const satisfies Record<string, Option>;
+type Config = { [K in keyof typeof OPTIONS]: (typeof OPTIONS)[K]["kind"] extends "boolean" ? boolean : (typeof OPTIONS)[K]["kind"] extends "number" ? number : string[] };
+const envName = (key: string) => "MUSEBRIDGE_" + key.replace(/[A-Z]/g, (c) => "_" + c).toUpperCase();
+const CONFIG: Config = (() => {
+  const errors: string[] = [];
+  let file: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(readFileSync(CONFIG_FILE, "utf8"));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) file = parsed;
+    else errors.push("config.json is not a JSON object");
+  } catch (e: any) {
+    if (e?.code !== "ENOENT") errors.push("config.json could not be read as JSON");
+  }
+  for (const key of Object.keys(file)) if (!(key in OPTIONS)) errors.push(`unknown config.json key ${JSON.stringify(key)}`);
+  const parse = (option: Option, value: unknown, fromEnv: boolean): unknown => {
+    if (option.kind === "boolean") {
+      if (!fromEnv) return typeof value === "boolean" ? value : undefined;
+      if (value === "1" || value === "true") return true;
+      if (value === "0" || value === "false") return false;
+      return undefined;
+    }
+    if (option.kind === "number") {
+      const n = fromEnv ? (/^-?\d+(\.\d+)?$/.test(String(value).trim()) ? Number(value) : NaN) : typeof value === "number" ? value : NaN;
+      if (!Number.isFinite(n) || (option.min !== undefined && n < option.min) || (option.max !== undefined && n > option.max)) return undefined;
+      return n;
+    }
+    if (fromEnv) return String(value).split(":").filter(Boolean);
+    return Array.isArray(value) && value.every((v) => typeof v === "string") ? value.filter(Boolean) : undefined;
+  };
+  const out: Record<string, unknown> = {};
+  for (const [key, option] of Object.entries(OPTIONS)) {
+    const env = envName(key);
+    const range = option.kind === "number" && (option.min !== undefined || option.max !== undefined)
+      ? ` between ${option.min ?? "-inf"} and ${option.max ?? "inf"}` : "";
+    const fromSource = (value: unknown, fromEnv: boolean, source: string) => {
+      if (value === undefined) return undefined;
+      const parsed = parse(option, value, fromEnv);
+      if (parsed === undefined) errors.push(`${source} is not a valid ${option.kind}${range}`);
+      return parsed;
+    };
+    const envValue = fromSource(process.env[env], true, env);
+    const fileValue = key in file ? fromSource(file[key], false, `${key} in config.json`) : undefined;
+    out[key] = envValue ?? fileValue ?? (Array.isArray(option.default) ? [...option.default] : option.default);
+  }
+  if (errors.length) throw new Error(`Muse Bridge configuration error:\n- ${errors.join("\n- ")}`);
+  return out as Config;
+})();
+// Debug logging holds metadata (sizes, states, timings) and safe error messages unless payload logging is
+// explicitly on: debugPayloads also logs sent/reply text (truncated, as the log always truncates) and implies
+// debug logging. Payload logging only ever adds content on top of the metadata, never replaces it. Off by
+// default; meant for short diagnostic runs.
+const DEBUG_PAYLOADS = CONFIG.debugPayloads;
+const DEBUG = CONFIG.debug || DEBUG_PAYLOADS;
+const WAIT_MS = { coding: (CONFIG.waitSeconds || 300) * 1000, chat: (CONFIG.waitSeconds || 900) * 1000 }; // Muse's own tasks can take a while
+const POLL_MS = CONFIG.pollMs; // how often a waiting turn rechecks (events also wake it)
+const SETTLE_MS = CONFIG.settleMs;
+const IDLE_CLOSE_MS = CONFIG.idleCloseMs;
+const RETRY_MS = CONFIG.retrySeconds * 1000; // how long to keep retrying an unavailable Muse
 const RETRY_POLL_MS = 3_000;
 const TOKEN_LIFETIME_MS = 3 * 3600_000; // the SDK rotates device tokens once they are 3 hours old
 
@@ -58,7 +123,7 @@ const realPath = (p: string): string => {
 };
 const HOME_REAL = realPath(HOME);
 const DENY_DIRS = [HOME, join(HOME, ".ssh"), join(HOME, ".aws"), join(HOME, ".gnupg"), join(HOME, ".pi"),
-  ...(process.env.MUSEBRIDGE_DENY_DIRS ?? "").split(":").filter(Boolean)].map((d) => realPath(d.replace(/^~/, HOME)));
+  ...CONFIG.denyDirs].map((d) => realPath(d.replace(/^~/, HOME)));
 
 type Mode = "chat" | "coding";
 const modeOf = (model: any): Mode => (model?.id === "muse-chat" ? "chat" : "coding");
@@ -356,7 +421,7 @@ async function getLink(accessToken: string, signal?: AbortSignal): Promise<MuseL
 
 // Tests replace the connection with a fake Muse.
 let connectImpl: (accessToken: string, signal?: AbortSignal) => Promise<MuseLink> = connectDevice;
-export const __test = { connectDevice, setConnect(fn: typeof connectImpl) { connectImpl = fn; link?.close(new Error("test reset")); link = undefined; } };
+export const __test = { connectDevice, config: { options: OPTIONS, values: CONFIG, envName }, setConnect(fn: typeof connectImpl) { connectImpl = fn; link?.close(new Error("test reset")); link = undefined; } };
 
 function releaseLink() {
   clearTimeout(idleTimer);
@@ -452,8 +517,8 @@ async function exchange(threadId: string, text: string, isNew: boolean, accessTo
       : mode === "chat" ? "; if Muse is waiting for your approval, answer it in the Muse app" : "";
     const logHint = approval ? "; Muse is waiting for your approval in the Muse app" : hint;
     throw new BridgeError("timeout",
-      `No reply from the Muse agent within ${Math.round(waitMs / 1000)}s (set MUSEBRIDGE_WAIT_SECONDS to wait longer${hint})`,
-      `No reply from the Muse agent within ${Math.round(waitMs / 1000)}s (set MUSEBRIDGE_WAIT_SECONDS to wait longer${logHint})`);
+      `No reply from the Muse agent within ${Math.round(waitMs / 1000)}s (set MUSEBRIDGE_WAIT_SECONDS or waitSeconds in config.json to wait longer${hint})`,
+      `No reply from the Muse agent within ${Math.round(waitMs / 1000)}s (set MUSEBRIDGE_WAIT_SECONDS or waitSeconds in config.json to wait longer${logHint})`);
   } catch (e: any) {
     if (e instanceof MuseHttpError && (e.status === 401 || e.status === 403)) throw new BridgeError("auth", AUTH_MESSAGE);
     throw e;
@@ -713,8 +778,8 @@ function guardWorkingDirectory() {
   const cwd = realPath(process.cwd());
   const denied = DENY_DIRS.find((d) => (d === HOME_REAL ? cwd === d : cwd === d || cwd.startsWith(d + sep)));
   if (denied) throw new BridgeError("denied",
-    `Muse Bridge does not run in ${cwd} (protected: ${denied}). Start Pi in a project folder, or adjust MUSEBRIDGE_DENY_DIRS.`,
-    "Muse Bridge does not run in a protected folder. Start Pi in a project folder, or adjust MUSEBRIDGE_DENY_DIRS.");
+    `Muse Bridge does not run in ${cwd} (protected: ${denied}). Start Pi in a project folder, or adjust MUSEBRIDGE_DENY_DIRS / denyDirs in config.json.`,
+    "Muse Bridge does not run in a protected folder. Start Pi in a project folder, or adjust MUSEBRIDGE_DENY_DIRS / denyDirs in config.json.");
 }
 
 // ---------- the Pi stream ----------
